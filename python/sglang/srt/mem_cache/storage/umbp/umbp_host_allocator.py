@@ -6,7 +6,7 @@ from typing import Any, Dict
 
 import torch
 
-from sglang.srt.mem_cache.pool_host.common import HostTensorAllocator
+from sglang.srt.mem_cache.pool_host.common import HostTensorAllocator, hicache_numa_node
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,13 @@ class UMBPHostTensorAllocator(HostTensorAllocator):
         self._hugepage_size = _int_env(
             "SGLANG_HICACHE_HOST_HUGEPAGE_SIZE", 2 * 1024 * 1024
         )
-        self._numa_node = _int_env("SGLANG_HICACHE_HOST_NUMA_NODE", -1)
+        # UMBP binds inside its own allocator, so the MPOL_BIND window the
+        # other host allocators run under does not reach it; hand it the same
+        # node explicitly. -1 is UMBP's "no binding".
+        pinned_node = hicache_numa_node()
+        self._numa_node = _int_env(
+            "SGLANG_HICACHE_HOST_NUMA_NODE", -1 if pinned_node is None else pinned_node
+        )
         self._prefault = _bool_env("SGLANG_HICACHE_HOST_PREFAULT", True)
         self._handles: Dict[int, Any] = {}
 

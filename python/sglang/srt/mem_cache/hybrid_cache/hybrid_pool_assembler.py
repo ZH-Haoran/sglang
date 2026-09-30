@@ -144,7 +144,7 @@ def build_kv_host_pool(
     kv_host_pool_cls = (
         MLATokenToKVPoolHost if use_mla else get_mha_host_pool_cls(kv_pool)
     )
-    kwargs = {}
+    kwargs = {"buffer_device": get_memory().hicache_buffer_device}
     if override_kv_cache_dim is not None:
         kwargs["override_kv_cache_dim"] = override_kv_cache_dim
     if mtp_draft_device_pools:

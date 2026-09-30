@@ -604,6 +604,19 @@ class HiCacheController:
                 self.page_get_func = self._page_get_zero_copy
                 self.page_set_func = self._page_set_zero_copy
 
+            if self.mem_pool_host.on_device and (
+                self.page_get_func is self._generic_page_get
+            ):
+                # The generic path stages every page through a host tensor
+                # (get_data_page / set_from_flat_data_page), which is the hop
+                # --hicache-buffer-device gpu exists to remove.
+                raise ValueError(
+                    f"--hicache-buffer-device gpu needs a zero-copy storage "
+                    f"backend; {self.storage_backend_type!r} only implements "
+                    "the generic page interface, which copies through host "
+                    "memory."
+                )
+
             # Ensure stop_event is clear before starting threads.
             self.storage_stop_event.clear()
             self._start_storage_threads()

@@ -7,10 +7,12 @@ import mmap
 import os
 import uuid
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.utils.numa_utils import capture_mempolicy, use_mempolicy
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,8 @@ try:
     ]
     _libc.munmap.restype = ctypes.c_int
     _libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    _libc.madvise.restype = ctypes.c_int
+    _libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 except OSError:
     _libc = None
 
@@ -70,6 +74,63 @@ def _has_madv_populate_write() -> bool:
         probe.close()
 
 
+# Populating a mapping costs per byte, not per page: the kernel zeroes every
+# page as it faults. One thread lands far below the memory link -- ~3 GB/s on
+# local DRAM, and ~0.07 GB/s against a CXL-attached node, where a 512 GB pool
+# would take two hours. Chunking the madvise across threads recovers ~25x there
+# (16 threads measured best; past that the CXL link is the limit and more
+# threads regress). Small mappings are left alone -- thread setup dominates.
+_PARALLEL_POPULATE_MIN_BYTES = 1 << 30
+_PARALLEL_POPULATE_MAX_THREADS = 16
+
+
+def _populate_thread_count(alloc_bytes: int) -> int:
+    # ctypes releases the GIL around the call; mmap.madvise does not, so the
+    # libc route is what makes the threads actually run concurrently.
+    if _libc is None or alloc_bytes < _PARALLEL_POPULATE_MIN_BYTES:
+        return 1
+    return max(1, min(_PARALLEL_POPULATE_MAX_THREADS, len(os.sched_getaffinity(0))))
+
+
+def _madvise(addr: int, length: int, advice: int) -> None:
+    if _libc.madvise(ctypes.c_void_p(addr), ctypes.c_size_t(length), advice) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+
+
+def _populate_write(mm: mmap.mmap, alloc_bytes: int) -> None:
+    """Fault in and dirty every page of `mm`, in parallel when it is worth it."""
+    n_threads = _populate_thread_count(alloc_bytes)
+    if n_threads == 1:
+        mm.madvise(_MADV_POPULATE_WRITE)
+        return
+
+    # A thread inherits the creating thread's NUMA policy, so a pool created
+    # before the bind would populate unbound and place every page on the wrong
+    # node. Hand each worker the caller's policy explicitly.
+    policy = capture_mempolicy()
+    chunk = max(mmap.PAGESIZE, (alloc_bytes // n_threads) & ~(mmap.PAGESIZE - 1))
+    view = ctypes.c_char.from_buffer(mm)
+    try:
+        base = ctypes.addressof(view)
+        spans = [
+            (base + off, min(chunk, alloc_bytes - off))
+            for off in range(0, alloc_bytes, chunk)
+        ]
+
+        def populate(span):
+            with use_mempolicy(policy):
+                _madvise(span[0], span[1], _MADV_POPULATE_WRITE)
+
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            for _ in pool.map(populate, spans):
+                pass
+    finally:
+        # mmap refuses to close (and so to munmap) while a buffer export is
+        # live, so the view must not outlive this call.
+        del view
+
+
 def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
     """mmap `alloc_bytes` with every page already faulted in and writable.
 
@@ -82,7 +143,7 @@ def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
     """
     if _has_madv_populate_write():
         mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
-        mm.madvise(_MADV_POPULATE_WRITE)
+        _populate_write(mm, alloc_bytes)
         return mm
     return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
 

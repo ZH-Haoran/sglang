@@ -1,6 +1,10 @@
 import ctypes
+import ctypes.util
+import mmap
 import os
+import platform
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
@@ -8,14 +12,20 @@ from sglang.srt.environ import envs
 from sglang.srt.utils.numa_utils import (
     _handle_numa_bind_failure,
     _is_numa_available,
+    _mempolicy_api,
     _node_cpus,
     _numactl_cpu_mem_args,
     _probe_numactl_args,
     _query_numa_node_for_gpu,
     _strip_memory_args,
+    bind_host_memory_to_node,
+    can_bind_host_memory,
+    capture_mempolicy,
     configure_subprocess,
     get_numa_node_if_available,
     numa_bind_to_node,
+    numa_node_count,
+    use_mempolicy,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
@@ -587,6 +597,135 @@ class TestConfigureSubprocessProbeFailure(unittest.TestCase):
             self.assertIn("Invalid argument", str(cm.exception))
             mock_create.assert_not_called()
             mock_mp.assert_not_called()
+
+
+# get_mempolicy(2) flags: report the node backing `addr` rather than the
+# thread's policy. Used to read back where a page actually landed.
+_MPOL_F_NODE = 1 << 0
+_MPOL_F_ADDR = 1 << 1
+_MPOL_PREFERRED = 1
+
+
+def _page_node(addr: int) -> int:
+    """NUMA node holding the page at `addr`."""
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+    node = ctypes.c_int()
+    rc = libc.syscall(
+        ctypes.c_long(239),  # get_mempolicy on x86_64; guarded by the skip below
+        ctypes.byref(node),
+        None,
+        ctypes.c_ulong(0),
+        ctypes.c_void_p(addr),
+        ctypes.c_ulong(_MPOL_F_NODE | _MPOL_F_ADDR),
+    )
+    if rc != 0:
+        raise OSError(ctypes.get_errno(), "get_mempolicy(MPOL_F_ADDR)")
+    return node.value
+
+
+def _thread_policy() -> tuple:
+    """The calling thread's (mode, first set node) memory policy."""
+    set_fn, get_fn, _ = _mempolicy_api()
+    mode = ctypes.c_int()
+    mask = (ctypes.c_ulong * 16)()
+    assert get_fn(ctypes.byref(mode), mask, 1024) == 0
+    nodes = [i for i in range(1024) if mask[i // 64] & (1 << (i % 64))]
+    return mode.value, nodes
+
+
+class TestBindHostMemoryToNode(unittest.TestCase):
+    """Tests for the MPOL_BIND window the HiCache host pool allocates inside."""
+
+    def test_none_is_a_pass_through(self):
+        # An unpinned pool must not be silently treated as "node 0": every
+        # host allocator wraps its allocation in this context unconditionally.
+        before = _thread_policy()
+        with bind_host_memory_to_node(None):
+            self.assertEqual(_thread_policy(), before)
+        self.assertEqual(_thread_policy(), before)
+
+    @unittest.skipUnless(
+        can_bind_host_memory() and platform.machine() == "x86_64",
+        "set_mempolicy(2) unavailable or non-x86_64 syscall numbering",
+    )
+    def test_previous_policy_is_restored_not_cleared(self):
+        # The scheduler subprocess may already run under `numactl --membind`
+        # (configure_subprocess). Resetting to MPOL_DEFAULT on exit instead of
+        # restoring would unpin every later allocation on the thread, silently.
+        set_fn, _get_fn, _ = _mempolicy_api()
+        mask = (ctypes.c_ulong * 16)()
+        mask[0] = 1
+        self.assertEqual(set_fn(_MPOL_PREFERRED, mask, 1024), 0)
+        try:
+            with bind_host_memory_to_node(0):
+                pass
+            self.assertEqual(_thread_policy(), (_MPOL_PREFERRED, [0]))
+        finally:
+            set_fn(0, None, 1024)  # MPOL_DEFAULT
+
+    @unittest.skipUnless(
+        can_bind_host_memory()
+        and platform.machine() == "x86_64"
+        and numa_node_count() > 1,
+        "needs a multi-node x86_64 host",
+    )
+    def test_pages_faulted_inside_the_block_land_on_the_node(self):
+        # The whole point of the pin: pages must come from the requested node,
+        # not from wherever the allocating thread happens to be scheduled.
+        target = numa_node_count() - 1
+        buf = mmap.mmap(-1, 4 * 1024 * 1024, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
+        try:
+            with bind_host_memory_to_node(target):
+                buf.write(b"\0" * len(buf))
+                addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                self.assertEqual(_page_node(addr), target)
+        finally:
+            buf.close()
+
+
+class TestUseMempolicy(unittest.TestCase):
+    """Tests for carrying a memory policy onto a worker thread."""
+
+    @unittest.skipUnless(
+        can_bind_host_memory()
+        and platform.machine() == "x86_64"
+        and numa_node_count() > 1,
+        "needs a multi-node x86_64 host",
+    )
+    def test_a_worker_thread_does_not_inherit_the_callers_policy(self):
+        # A thread inherits the policy of the thread that created it, so a pool
+        # created before the bind (or reused across binds) faults pages on the
+        # wrong node. This is what use_mempolicy exists to fix; without it the
+        # parallel prefault silently ignores --hicache-numa-node.
+        target = numa_node_count() - 1
+        pool = ThreadPoolExecutor(1)
+        self.addCleanup(pool.shutdown)
+        # ThreadPoolExecutor spawns lazily, so force the worker to exist before
+        # the binding -- that is the shape a hoisted/reused pool has.
+        pool.submit(int).result()
+        with bind_host_memory_to_node(target):
+            worker_policy = pool.submit(capture_mempolicy).result()
+            caller_policy = capture_mempolicy()
+        self.assertNotEqual(worker_policy[0], caller_policy[0])
+
+        with bind_host_memory_to_node(target):
+            policy = capture_mempolicy()
+            carried = pool.submit(
+                lambda: self._under(policy, capture_mempolicy)
+            ).result()
+        self.assertEqual(carried[0], policy[0])
+        self.assertEqual(list(carried[1]), list(policy[1]))
+
+    @staticmethod
+    def _under(policy, fn):
+        with use_mempolicy(policy):
+            return fn()
+
+    def test_none_policy_is_a_pass_through(self):
+        # capture_mempolicy returns None where the syscalls are unavailable;
+        # every caller wraps unconditionally and must still run there.
+        with use_mempolicy(None):
+            pass
 
 
 if __name__ == "__main__":

@@ -35,6 +35,8 @@ def handle_hicache(server_args: Any):
         return
 
     validate_hicache_host_memory_mode(server_args)
+    validate_hicache_buffer_device(server_args)
+    validate_hicache_numa_node(server_args)
 
     # Step 1: Initial layout-io compatibility normalization.
     resolve_layout_io_compatibility(server_args)
@@ -66,6 +68,89 @@ def handle_hicache_ratio_default(server_args: Any):
                 1.2 if cfg.hicache_host_memory_mode == "buffer_only" else 2.0
             ),
         )
+
+
+def validate_hicache_buffer_device(server_args: Any):
+    """Gate --hicache-buffer-device gpu on the stack it actually works with."""
+    cfg = resolving_view(server_args)
+    if cfg.hicache_buffer_device == "cpu":
+        return
+    if cfg.hicache_buffer_device != "gpu":
+        raise ValueError(
+            "hicache_buffer_device must be 'cpu' or 'gpu', "
+            f"got {cfg.hicache_buffer_device!r}"
+        )
+
+    # The VRAM pool must never hold a second copy of what the device pool
+    # already has. Two shapes satisfy that:
+    #   buffer_only -- each staged page is freed at the transfer ack, so the
+    #     pool is a transient window, not a tier.
+    #   cache + write_back -- eviction *moves* a node into the pool (the
+    #     device slots are freed by the demote that follows the backup), so
+    #     the VRAM spend is a relocation, not a duplicate. The retained tier
+    #     is what makes the demote legal: buffer_only frees the slot at ack,
+    #     which would leave the demoted node pointing at reclaimed staging.
+    # cache + write_through/_selective is the real duplicate: the node stays
+    # device-resident and is copied into VRAM as well.
+    if (
+        cfg.hicache_host_memory_mode != "buffer_only"
+        and cfg.hicache_write_policy != "write_back"
+    ):
+        raise ValueError(
+            "--hicache-buffer-device gpu in --hicache-host-memory-mode cache "
+            f"requires --hicache-write-policy write_back; got "
+            f"{cfg.hicache_write_policy!r}. A write-through node stays "
+            "device-resident, so the VRAM pool would hold a second copy of KV "
+            "the device pool already has. Use write_back (pages move to the "
+            "pool on eviction), or --hicache-host-memory-mode buffer_only."
+        )
+    if cfg.hicache_storage_backend is None:
+        raise ValueError(
+            "--hicache-buffer-device gpu requires a storage backend "
+            "(--hicache-storage-backend): with no L3 there is nothing for the "
+            "device buffer to stage to."
+        )
+    # Only the page-contiguous layouts yield one descriptor per page; the pool
+    # class re-checks this, but failing here gives a better message.
+    if cfg.hicache_mem_layout not in ("page_first", "page_first_direct"):
+        raise ValueError(
+            "--hicache-buffer-device gpu requires --hicache-mem-layout "
+            "page_first or page_first_direct; got "
+            f"{cfg.hicache_mem_layout!r}."
+        )
+
+
+def validate_hicache_numa_node(server_args: Any):
+    """Reject a NUMA pin this host or this pool shape cannot honor."""
+    from sglang.srt.utils.numa_utils import bind_host_memory_to_node, numa_node_count
+
+    cfg = resolving_view(server_args)
+    node = cfg.hicache_numa_node
+    if node is None:
+        return
+
+    if cfg.hicache_buffer_device != "cpu":
+        raise ValueError(
+            "--hicache-numa-node pins host pages, but --hicache-buffer-device "
+            f"{cfg.hicache_buffer_device!r} keeps the pool in device memory. "
+            "Drop one of the two."
+        )
+    node_count = numa_node_count()
+    if node < 0 or (node_count and node >= node_count):
+        raise ValueError(
+            f"--hicache-numa-node {node} is not a NUMA node on this host; it "
+            f"exposes {node_count} node(s) under /sys/devices/system/node."
+        )
+    # Apply and immediately restore the policy: a pin rejected by seccomp or by
+    # the cgroup's cpuset.mems must fail here, not hours later when a host pool
+    # allocation trips over it.
+    try:
+        with bind_host_memory_to_node(node):
+            pass
+    except RuntimeError as exc:
+        raise ValueError(
+            f"--hicache-numa-node {node} cannot be applied: {exc}"
+        ) from exc
 
 
 def resolve_hicache_dcp_compatibility(server_args: Any):

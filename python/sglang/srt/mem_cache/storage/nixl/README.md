@@ -447,6 +447,44 @@ The following keys are placed at the **top level** of the config file (not insid
 | `l3_cleaner_enabled` | boolean | `true` | Enable the built-in background cleaner for FILE-backed L3 storage. Set to `false` when using an external cleaner. |
 | `l3_cleaner_high_watermark` | float | `80.0` | Start cleanup when the built-in cleaner is enabled and the filesystem containing a configured storage directory reaches this disk-usage percentage. |
 | `l3_cleaner_low_watermark` | float | `70.0` | Stop cleanup after hot filesystems drop below this disk-usage percentage. Must be lower than `l3_cleaner_high_watermark`. |
+| `max_reg_bytes` | int | `16777216` | Largest region passed to a single NIXL memory registration. cuFile rejects a `cuFileBufRegister` above `max_direct_io_size_kb` (16 MiB by default) with "R/W shadow buffer memory allocation failed", after which the GDS plugin logs `will use compat mode` and stops doing GPU DMA. A device KV pool is registered in page-stride-aligned chunks of at most this size. Also settable via `SGLANG_HICACHE_NIXL_MAX_REG_BYTES`. |
+| `max_xfer_descs` | int | `128` | Maximum descriptors in one NIXL transfer; larger batches are split. A zero-copy page batch emits a `_k` and a `_v` descriptor per page on non-MLA models, so a full `STORAGE_BATCH_SIZE` (128) batch is 256 entries -- past cuFile's 128-entry batch context, which surfaces as `Error in IO Batch Get Status` on GDS/GDS_MT. Also settable via `SGLANG_HICACHE_NIXL_MAX_XFER_DESCS`. |
+
+**GPUDirect Storage: keeping host memory off the transfer path**
+
+By default the HiCache pool NIXL registers is host memory, so even the GDS plugin
+moves bytes between a file and host DRAM -- cuFile takes its AIO path
+(`nvfs p2p nr: 0` in `cufile.log`), not a GPU DMA. To put the pool in VRAM so GDS
+can DMA between the file and the GPU directly:
+
+```
+--hicache-host-memory-mode buffer_only --hicache-buffer-device gpu \
+--hicache-mem-layout page_first --hicache-storage-backend nixl
+```
+
+The pool is then registered as `VRAM` instead of `DRAM`, and the device<->pool
+hop becomes a D2D gather/scatter by the existing `lf_pf` kernels rather than a
+PCIe copy. Constraints, all enforced at startup:
+
+* `buffer_only` only -- in `cache` mode the pool is a retained L2 tier, and
+  keeping that in VRAM spends device memory to cache what the device pool holds.
+* A page-contiguous layout (`page_first` / `page_first_direct`). A `layer_first`
+  page is one region per layer, which cannot be one storage descriptor.
+* A zero-copy storage backend. The generic page interface and the bounce-buffer
+  fallback both stage through host memory, which is the hop this mode removes.
+* Not supported for asymmetric K/V head dims (`head_dim != v_head_dim`).
+* One KV page must fit inside `max_reg_bytes` (16 MiB), which bounds
+  `--page-size` for a given model.
+
+Confirm GPU DMA is actually engaged rather than silently falling back: with
+`cufile.log` enabled, `nvfs_p2p.completed_nr_ios` should be non-zero and
+`aio.completed_nr_ios` zero. `/proc/driver/nvidia-fs/stats` should show
+`Bar1-map` succeeding and a non-zero `Registered_MiB`.
+
+This does not eliminate the staging tier, it relocates it: a page must be
+contiguous before it can reach storage, and the buffer now competes with the KV
+cache for VRAM. Size it with `--hicache-ratio` / `--hicache-size` and leave room
+via `--mem-fraction-static`.
 
 **Page-alignment and `O_DIRECT`**
 

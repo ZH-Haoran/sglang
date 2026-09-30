@@ -2727,6 +2727,30 @@ class ServerArgs:
         ),
         NS("memory"),
     ] = "cache"
+    hicache_buffer_device: A[
+        str,
+        Arg(
+            help="Where the HiCache staging/host KV pool physically lives. "
+            "'cpu' is the normal host tier. 'gpu' keeps the pool in device "
+            "memory so a GPUDirect Storage backend can DMA straight between "
+            "the pool and the file with no host bounce; it requires "
+            "--hicache-host-memory-mode buffer_only and spends VRAM that would "
+            "otherwise hold KV cache.",
+            choices=["cpu", "gpu"],
+        ),
+        NS("memory"),
+    ] = "cpu"
+    hicache_numa_node: A[
+        Optional[int],
+        "Pin the HiCache host KV pool to a single NUMA node: every page it "
+        "offloads is allocated with a hard MPOL_BIND policy on that node, so "
+        "the cache never spills onto remote memory. Requires --hicache-buffer-"
+        "device cpu, and the node must hold the whole pool -- an allocation "
+        "that no longer fits fails instead of falling back to another node. "
+        "Unset means the pool follows whatever policy the process already has "
+        "(see --numa-node).",
+        NS("memory"),
+    ] = None
     hicache_ratio: A[
         Optional[float],
         "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",

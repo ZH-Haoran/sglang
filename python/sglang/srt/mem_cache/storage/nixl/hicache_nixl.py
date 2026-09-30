@@ -19,11 +19,14 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache
+from sglang.srt.mem_cache.pool_host.common import hicache_numa_node
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
 from sglang.srt.mem_cache.storage.nixl.nixl_cleaner import HiCacheL3Cleaner
+from sglang.srt.utils.numa_utils import bind_host_memory_to_node
 
 from .nixl_registry import NixlRegistry
 from .nixl_utils import NixlBackendConfig, NixlBackendSelection, NixlFileManager
+from .nixl_xfer_trace import NixlXferTracer, resolve_trace_path
 
 try:
     from nixl._api import nixl_agent, nixl_agent_config, nixlBind
@@ -153,6 +156,27 @@ class HiCacheNixl(HiCacheStorage):
         # non-zero-copy: two registrations, one bounce buffer per direction
         # (set/get) so the two storage threads never share slots.
         self._host_regs: List[Any] = []
+        # NIXL mem type of the pool side of every transfer. "VRAM" when the
+        # HiCache staging pool lives in device memory
+        # (--hicache-buffer-device gpu), which is what lets a GDS plugin DMA
+        # between the file and the GPU with no host bounce.
+        self._pool_mem_type = "DRAM"
+        self._max_xfer_descs = nixlconfig.get_max_xfer_descs()
+        self._max_reg_bytes = nixlconfig.get_max_reg_bytes()
+        trace_path = resolve_trace_path(
+            envs.SGLANG_HICACHE_NIXL_XFER_TRACE.get(), tp_rank
+        )
+        # Pool placement is only known at register_mem_pool_host, which emits a
+        # "pool_registered" marker; the trace carries no mem type before that.
+        self._tracer: Optional[NixlXferTracer] = (
+            NixlXferTracer(
+                trace_path,
+                tp_rank=tp_rank,
+                backend=self.backend_selector.backend_name,
+            )
+            if trace_path
+            else None
+        )
         self._bounce_set: Optional[torch.Tensor] = None
         self._bounce_get: Optional[torch.Tensor] = None
         self._bounce_page_bytes: Optional[int] = None
@@ -286,17 +310,36 @@ class HiCacheNixl(HiCacheStorage):
             logger.error("Mismatch between number of host buffers and keys")
             return False
 
-        host_descs = self.agent.get_xfer_descs(
-            [(addr, size, 0) for (addr, size) in host_buffers], "DRAM"
-        )
-        if host_descs is None:
-            logger.error("Failed to build host xfer descs")
-            return False
-
-        with self.registry.storage(host_buffers, keys, direction) as storage_descs:
-            if storage_descs is None:
+        limit = self._max_xfer_descs
+        for start in range(0, len(host_buffers), limit):
+            chunk_buffers = host_buffers[start : start + limit]
+            chunk_keys = keys[start : start + limit]
+            host_descs = self.agent.get_xfer_descs(
+                [(addr, size, 0) for (addr, size) in chunk_buffers],
+                self._pool_mem_type,
+            )
+            if host_descs is None:
+                logger.error("Failed to build pool-side xfer descs")
                 return False
-            return self._xfer_and_wait(host_descs, storage_descs, direction)
+
+            with self.registry.storage(
+                chunk_buffers, chunk_keys, direction
+            ) as storage_descs:
+                if storage_descs is None:
+                    return False
+                started = time.perf_counter()
+                ok = self._xfer_and_wait(host_descs, storage_descs, direction)
+                if self._tracer is not None:
+                    self._tracer.record_transfer(
+                        direction=direction,
+                        num_descs=len(chunk_buffers),
+                        num_bytes=sum(size for _, size in chunk_buffers),
+                        elapsed_s=time.perf_counter() - started,
+                        ok=ok,
+                    )
+                if not ok:
+                    return False
+        return True
 
     def get(
         self,
@@ -335,6 +378,12 @@ class HiCacheNixl(HiCacheStorage):
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
         self._logical_anchor = False
+
+        # A device-resident staging pool (--hicache-buffer-device gpu) is
+        # registered as VRAM so the plugin DMAs between the file and the GPU.
+        self._pool_mem_type = "VRAM" if mem_pool_host.on_device else "DRAM"
+        if self._tracer is not None:
+            self._tracer.mark("pool_registered", mem_type=self._pool_mem_type)
 
         # enable zero-copy automatically if mem layout is page_first or page_first_direct
         self.is_zero_copy = self.mem_pool_host.layout in [
@@ -382,9 +431,25 @@ class HiCacheNixl(HiCacheStorage):
                 )
                 self.is_zero_copy = False
 
-        if self.is_zero_copy:
+        if self.is_zero_copy and self._pool_mem_type == "VRAM":
+            self._pre_register_device_pool(kv, mem_pool_host.page_stride_bytes)
+        elif self.is_zero_copy:
             self._pre_register_host(
-                kv.data_ptr(), kv.numel() * kv.element_size(), "kv_buffer"
+                kv.data_ptr(),
+                kv.numel() * kv.element_size(),
+                "kv_buffer",
+                self._pool_mem_type,
+            )
+        elif self._pool_mem_type == "VRAM":
+            # The bounce path stages every page through a host mmap buffer,
+            # which is exactly the hop --hicache-buffer-device gpu exists to
+            # remove. Fail rather than silently reintroduce it.
+            raise RuntimeError(
+                "--hicache-buffer-device gpu requires the zero-copy path, but "
+                f"it was disabled for the {mem_pool_host.layout!r} pool "
+                "(O_DIRECT stride alignment or an unsupported layout). Check "
+                "the warning above; falling back to bounce buffers would put "
+                "host memory back on the transfer path."
             )
         else:
             # One bounce buffer per direction so set/get run lock-free across
@@ -592,19 +657,68 @@ class HiCacheNixl(HiCacheStorage):
         buffer is page-aligned -- required when O_DIRECT is on for any
         file-based backend (POSIX/GDS/GDS_MT/3FS). pin_memory is currently
         unused (alloc_mmap does not support it)."""
-        buf = alloc_mmap((STORAGE_BATCH_SIZE, page_numel), dtype)
+        # Staged KV passes through this buffer, so it follows the host pool's
+        # NUMA pin rather than landing wherever the I/O thread happens to run.
+        with bind_host_memory_to_node(hicache_numa_node()):
+            buf = alloc_mmap((STORAGE_BATCH_SIZE, page_numel), dtype)
         self._pre_register_host(buf.data_ptr(), buf.numel() * buf.element_size(), kind)
         return buf
 
-    def _pre_register_host(self, base_addr: int, total_size: int, kind: str) -> None:
-        """Register a single DRAM region up-front and remember the handle."""
-        reg_descs = self.agent.get_reg_descs([(base_addr, total_size, 0, "")], "DRAM")
+    def _pre_register_device_pool(
+        self, kv: torch.Tensor, page_stride_bytes: Optional[int]
+    ) -> None:
+        """Register a device KV pool as VRAM, split into per-page-aligned chunks.
+
+        cuFile caps a single cuFileBufRegister at max_direct_io_size_kb (16 MiB
+        by default), so registering a multi-hundred-MB pool in one call fails
+        with "R/W shadow buffer memory allocation failed" and the GDS plugin
+        silently drops to compat mode -- no GPU DMA, which is the whole point
+        of the device buffer. Chunking on a page boundary keeps every transfer
+        descriptor inside exactly one registration.
+        """
+        if page_stride_bytes is None or page_stride_bytes <= 0:
+            raise RuntimeError(
+                "--hicache-buffer-device gpu needs the host pool to publish "
+                "page_stride_bytes so the VRAM registration can be split on a "
+                "page boundary; got "
+                f"{page_stride_bytes!r} for layout {self.mem_pool_host.layout!r}."
+            )
+        if page_stride_bytes > self._max_reg_bytes:
+            raise RuntimeError(
+                f"One KV page is {page_stride_bytes} bytes, larger than the "
+                f"{self._max_reg_bytes}-byte NIXL registration limit, so no "
+                "chunking can keep a page inside one registration. Lower "
+                "--page-size, or raise max_direct_io_size_kb in "
+                "/etc/cufile.json and set max_reg_bytes to match."
+            )
+        chunk_bytes = (self._max_reg_bytes // page_stride_bytes) * page_stride_bytes
+        base = kv.data_ptr()
+        total = kv.numel() * kv.element_size()
+        for offset in range(0, total, chunk_bytes):
+            size = min(chunk_bytes, total - offset)
+            self._pre_register_host(base + offset, size, "kv_buffer", "VRAM")
+        logger.info(
+            "HiCacheNixl: registered %.2f GB device KV pool as VRAM in %d "
+            "chunks of %d bytes (page stride %d).",
+            total / 1e9,
+            len(range(0, total, chunk_bytes)),
+            chunk_bytes,
+            page_stride_bytes,
+        )
+
+    def _pre_register_host(
+        self, base_addr: int, total_size: int, kind: str, mem_type: str = "DRAM"
+    ) -> None:
+        """Register a single pool-side region up-front and remember the handle."""
+        reg_descs = self.agent.get_reg_descs([(base_addr, total_size, 0, "")], mem_type)
         if reg_descs is None:
-            raise RuntimeError(f"Failed to build reg descs for host {kind}")
+            raise RuntimeError(f"Failed to build {mem_type} reg descs for {kind}")
         try:
             self._host_regs.append(self.agent.register_memory(reg_descs))
         except Exception as e:
-            raise RuntimeError(f"Failed to pre-register host {kind} with NIXL") from e
+            raise RuntimeError(
+                f"Failed to pre-register {kind} ({mem_type}) with NIXL"
+            ) from e
 
     def clear(self) -> None:
         if self.file_manager is None:
@@ -612,6 +726,9 @@ class HiCacheNixl(HiCacheStorage):
         self.file_manager.clear()
 
     def close(self):
+        if self._tracer is not None:
+            self._tracer.close()
+            self._tracer = None
         if self._l3_cleaner is not None:
             self._l3_cleaner.stop()
             self._l3_cleaner = None

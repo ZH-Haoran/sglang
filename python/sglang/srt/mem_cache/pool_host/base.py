@@ -12,11 +12,15 @@ import torch
 from sglang.srt.distributed.parallel_state import get_world_group
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.mem_cache.pool_host.common import (
+    ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
     get_allocator_from_storage,
+    hicache_numa_node,
+    make_device_allocator,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.numa_utils import numa_node_free_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +58,26 @@ def host_memory_budget_bytes() -> int:
     psutil reports the whole machine, so co-located ranks each see the same free
     memory; without the split every rank sizes its pool against all of it and
     the host is oversubscribed by the number of ranks it holds.
+
+    Under --hicache-numa-node the pool cannot spill past that node, so the
+    budget is the node's free memory instead of the machine's. The same
+    ranks_per_host split applies: the pin is one global setting, so every
+    co-located rank claims the same node.
     """
-    free = psutil.virtual_memory().available - HICACHE_HOST_MEMORY_RESERVE_BYTES
-    return free // ranks_per_host()
+    numa_node = hicache_numa_node()
+    free = None
+    if numa_node is not None:
+        free = numa_node_free_bytes(numa_node)
+        if free is None:
+            logger.warning(
+                "Cannot read free memory for NUMA node %d; sizing the HiCache "
+                "host pool against whole-machine free memory instead, which "
+                "over-estimates what the pinned node can hold.",
+                numa_node,
+            )
+    if free is None:
+        free = psutil.virtual_memory().available
+    return (free - HICACHE_HOST_MEMORY_RESERVE_BYTES) // ranks_per_host()
 
 
 def sync_fixed_hicache_size(size: int, host_size: int) -> int:
@@ -110,6 +131,15 @@ def synchronized(func):
     return wrapper
 
 
+# Layouts whose pages are contiguous, so one page is one storage descriptor.
+# layer_first would need one descriptor per layer and is rejected instead.
+PAGE_CONTIGUOUS_LAYOUTS = ("page_first", "page_first_direct")
+
+# Slack left to the caching allocator so a device buffer sized right up to free
+# VRAM does not push a later cuda alloc over the edge.
+_DEVICE_BUFFER_RESERVE_BYTES = 512 * 1024 * 1024
+
+
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
@@ -128,6 +158,7 @@ class HostKVCache(abc.ABC):
         dcp_rank: int = 0,
         *,
         pool_label: str = "kv",
+        buffer_device: str = "cpu",
     ):
         self.device_pool = device_pool
         self.pool_label = pool_label
@@ -141,7 +172,22 @@ class HostKVCache(abc.ABC):
         )
         self.page_size = page_size // dcp_size
         self.layout = layout
-        self.pin_memory = pin_memory
+        # Where the KV bytes physically live: "cpu" for a normal host tier, the
+        # accelerator under --hicache-buffer-device gpu, which lets a GPUDirect
+        # Storage backend DMA between the pool and the file with no host
+        # bounce. Bookkeeping tensors (mem_state, free_slots, slot_used) stay
+        # on self.device either way -- the allocator runs on the scheduler
+        # thread and must not serialize against the model stream.
+        self.buffer_device = (
+            device_pool.device if buffer_device == "gpu" else buffer_device
+        )
+        self.on_device = self.buffer_device != "cpu"
+        # No host pages to pin when the buffer is in VRAM; this also keeps
+        # destroy() from trying to cudaHostUnregister it.
+        self.pin_memory = pin_memory and not self.on_device
+        # NUMA node this pool's pages are confined to; None when unpinned or
+        # when the buffer lives in VRAM and has no host pages at all.
+        self.numa_node = None if self.on_device else hicache_numa_node()
         self.device = device
         self.allocator = get_allocator_from_storage(allocator_type)
         self.can_use_write_back_jit = False
@@ -160,7 +206,9 @@ class HostKVCache(abc.ABC):
         self.start_layer = device_pool.start_layer
         self.end_layer = device_pool.end_layer
 
-        if self.size <= device_pool.size:
+        # A buffer_only/device staging pool is not an L2 tier, so being
+        # smaller than the device pool is the intended sizing, not a warning.
+        if self.size <= device_pool.size and not self.on_device:
             logger.warning(
                 "HiCache %s host pool (%d tokens) is smaller than the device pool (%d tokens);"
                 "L2 cache effectiveness is reduced."
@@ -170,38 +218,40 @@ class HostKVCache(abc.ABC):
                 device_pool.size,
             )
 
-        # Verify there is enough available host memory.
+        # Verify there is enough memory available on the backing device.
         requested_bytes = self.size * self.size_per_token
-        available_bytes = host_memory_budget_bytes()
-        if requested_bytes > available_bytes:
-            raise ValueError(
-                f"Not enough host memory available. Requesting "
-                f"{requested_bytes / 1e9:.2f} GB but only have "
-                f"{available_bytes / 1e9:.2f} GB free. Please reduce the "
-                f"size of the hierarchical cache."
+        self._check_buffer_budget(requested_bytes)
+        buffer_location = self.buffer_device
+        if self.numa_node is not None:
+            buffer_location += f" (NUMA node {self.numa_node})"
+        draft_layer_num = self.layer_num - self.target_layer_num
+        if draft_layer_num > 0:
+            logger.info(
+                "Allocating %s hierarchical KV pool on %s: %d tokens, "
+                "%.2f GB, packed MTP KV layers: "
+                "target_layers=%d, draft_layers=%d, total_layers=%d.",
+                pool_label,
+                buffer_location,
+                self.size,
+                requested_bytes / 1e9,
+                self.target_layer_num,
+                draft_layer_num,
+                self.layer_num,
             )
         else:
-            draft_layer_num = self.layer_num - self.target_layer_num
-            if draft_layer_num > 0:
-                logger.info(
-                    "Allocating %s hierarchical KV host pool: %d tokens, "
-                    "%.2f GB host memory, packed MTP KV layers: "
-                    "target_layers=%d, draft_layers=%d, total_layers=%d.",
-                    pool_label,
-                    self.size,
-                    requested_bytes / 1e9,
-                    self.target_layer_num,
-                    draft_layer_num,
-                    self.layer_num,
-                )
-            else:
-                logger.info(
-                    "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory.",
-                    pool_label,
-                    self.size,
-                    requested_bytes / 1e9,
-                )
+            logger.info(
+                "Allocating %s hierarchical KV pool on %s: %d tokens, %.2f GB.",
+                pool_label,
+                buffer_location,
+                self.size,
+                requested_bytes / 1e9,
+            )
 
+        # Address-space distance between consecutive pages within one buffer
+        # half; set by init_kv_buffer for the page-contiguous layouts. The
+        # storage backend registers on a multiple of this so no page straddles
+        # two registrations. None when the layout has no single page stride.
+        self.page_stride_bytes: Optional[int] = None
         self.kv_buffer = self.init_kv_buffer()
         self.fd = getattr(self.allocator, "fd", None)
 
@@ -228,6 +278,49 @@ class HostKVCache(abc.ABC):
                 if buf is not None:
                     _cuda_host_unregister(buf)
         self.kv_buffer = None
+
+    def _check_buffer_budget(self, requested_bytes: int) -> None:
+        """Fail fast when the pool does not fit in its backing memory."""
+        if self.on_device:
+            self._check_device_buffer_budget(requested_bytes)
+            return
+        available_bytes = host_memory_budget_bytes()
+        if requested_bytes > available_bytes:
+            where = (
+                f" on NUMA node {self.numa_node}" if self.numa_node is not None else ""
+            )
+            raise ValueError(
+                f"Not enough host memory available{where}. Requesting "
+                f"{requested_bytes / 1e9:.2f} GB but only have "
+                f"{available_bytes / 1e9:.2f} GB free. Please reduce the "
+                f"size of the hierarchical cache."
+            )
+
+    def _check_device_buffer_budget(self, requested_bytes: int) -> None:
+        if self.layout not in PAGE_CONTIGUOUS_LAYOUTS:
+            raise ValueError(
+                f"--hicache-buffer-device gpu requires a page-contiguous layout "
+                f"{PAGE_CONTIGUOUS_LAYOUTS}; got --hicache-mem-layout "
+                f"{self.layout!r}. A layer_first page is one region per layer, "
+                "which cannot be written to storage as a single descriptor."
+            )
+        free_bytes, _total_bytes = torch.cuda.mem_get_info(self.buffer_device)
+        budget = free_bytes - _DEVICE_BUFFER_RESERVE_BYTES
+        if requested_bytes > budget:
+            raise ValueError(
+                f"Not enough device memory for the {self.pool_label} HiCache "
+                f"staging pool. Requesting {requested_bytes / 1e9:.2f} GB but "
+                f"only {budget / 1e9:.2f} GB is free on {self.buffer_device}. "
+                "The staging pool competes with the KV cache for VRAM: lower "
+                "--hicache-ratio/--hicache-size, or lower --mem-fraction-static "
+                "to leave room."
+            )
+
+    def _kv_alloc_func(self):
+        """Allocator for the KV buffer, host-pinned or device-resident."""
+        if self.on_device:
+            return make_device_allocator(self.buffer_device)
+        return ALLOC_MEMORY_FUNCS[self.device_pool.device]
 
     @abc.abstractmethod
     def get_size_per_token(self):

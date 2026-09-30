@@ -55,6 +55,29 @@ class HostPoolGroup:
         ]
         self.can_use_write_back_jit = all(child_write_back_jit)
         self.supports_per_pool_backup_indices = any(child_write_back_jit)
+        self._refresh_buffer_placement()
+
+    def _refresh_buffer_placement(self) -> None:
+        """Mirror the entries' buffer placement onto the group facade.
+
+        The group is addressed as one pool by the cache controller and the
+        storage backend, so a group holding both a host pool and a device pool
+        has no single answer for which memory the transfer path targets.
+        """
+        placements = {entry.host_pool.buffer_device for entry in self.entries}
+        if len(placements) > 1:
+            named = ", ".join(
+                f"{entry.name}={entry.host_pool.buffer_device}"
+                for entry in self.entries
+            )
+            raise ValueError(
+                "HostPoolGroup pools must share one buffer device; got "
+                f"{named}. Mixing a host pool with a --hicache-buffer-device "
+                "gpu pool would leave the transfer path without a single "
+                "memory type to register."
+            )
+        self.buffer_device = placements.pop()
+        self.on_device = self.buffer_device != "cpu"
 
     def add_entry(self, entry: PoolEntry) -> None:
         if entry.name in self.entry_map:

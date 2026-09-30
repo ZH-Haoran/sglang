@@ -75,6 +75,10 @@ class LogicalHostPool:
         self.kv_buffer = None
         self.size_per_token = 0
         self.allocator = None
+        # Holds no KV bytes at all, so it is never the device-resident buffer
+        # a --hicache-buffer-device gpu pool provides.
+        self.buffer_device = "cpu"
+        self.on_device = False
         self.can_use_write_back_jit = True
         self.lock = threading.RLock()
         self.clear()

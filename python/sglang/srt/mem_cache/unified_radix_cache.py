@@ -1370,16 +1370,53 @@ class UnifiedRadixCache(BasePrefixCache):
     def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
         """Execute Backup action."""
         kv_tokens = len(device_value)
-        host_avail = self.cache_controller.mem_pool_host.available_size()
-        if host_avail < kv_tokens:
-            needed = kv_tokens - host_avail
-            if self.evict_host(needed) < needed:
-                return None
+        if not self._reserve_host_slots(kv_tokens):
+            return None
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         return self.cache_controller.write(
             device_value, node_id=node_id, extra_pools=aux_xfers or None
         )
+
+    def _reserve_host_slots(self, kv_tokens: int) -> bool:
+        """Make room in the host pool for one backup; False when it cannot.
+
+        write_back pins a node's host slot from the D2H launch until its L3
+        write acks, so a storage backend slower than the eviction rate fills
+        the pool with in-flight nodes that host eviction cannot touch. The
+        device pool then cannot drain either -- a write_back eviction frees
+        device slots only after its backup lands -- and the allocator fails
+        loud with a large evictable size. Draining the backup acks releases
+        those host locks, so wait on them rather than give up.
+        """
+
+        def short_by() -> int:
+            return kv_tokens - self.cache_controller.mem_pool_host.available_size()
+
+        needed = short_by()
+        if needed <= 0 or self.evict_host(needed) >= needed:
+            return True
+        if not self.is_write_back or not self.enable_storage:
+            return False
+
+        # Rank-agreed count: every rank must drain the same number of acks, and
+        # _drain_queue blocks until they arrive. MIN over the in-flight backups
+        # keeps a rank that launched fewer from waiting on acks that never come.
+        in_flight = torch.tensor(len(self.ongoing_backup), dtype=torch.int)
+        self._all_reduce(in_flight, torch.distributed.ReduceOp.MIN)
+        n_backup = int(in_flight.item())
+        if n_backup <= 0:
+            return False
+        self._drain_storage_control_queues_impl(
+            n_storage_hit=0,
+            n_ack_prefetch=0,
+            n_backup=n_backup,
+            n_release=None,
+            extra_release_counts=None,
+            log_metrics=False,
+        )
+        needed = short_by()
+        return needed <= 0 or self.evict_host(needed) >= needed
 
     def _track_write_through_node(
         self,

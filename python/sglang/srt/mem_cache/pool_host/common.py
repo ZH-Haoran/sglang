@@ -4,12 +4,14 @@ import json
 import logging
 import os
 from collections import defaultdict
+from typing import Optional
 
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
-from sglang.srt.runtime_context import get_memory
+from sglang.srt.runtime_context import get_context, get_memory
+from sglang.srt.utils.numa_utils import bind_host_memory_to_node
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +105,19 @@ def get_allocator_from_storage(allocator_type):
         return HostTensorAllocator()
 
 
+def hicache_numa_node() -> Optional[int]:
+    """NUMA node the host KV pool is pinned to, or ``None`` when unpinned.
+
+    Read from the published config instead of being threaded through every
+    allocator: the DeepSeek-V4 paged pools and the mamba/DSA pools reach
+    ALLOC_MEMORY_FUNCS directly, and unit fixtures build host pools with no
+    config published at all.
+    """
+    if not get_context().is_config_namespace_published("memory"):
+        return None
+    return get_memory().hicache_numa_node
+
+
 def get_allocator_type() -> str:
     """The host-allocator kind the published HiCache configuration asks for."""
 
@@ -156,10 +171,11 @@ def _cuda_host_register(
         while offset < total:
             size = min(chunk_bytes, total - offset)
             ptr = base + offset
-            rc = int(cudart.cudaHostRegister(ptr, size, 0))
-            if rc != 0:
+            # cudaGetErrorString takes the cudaError enum, not its int value.
+            rc = cudart.cudaHostRegister(ptr, size, 0)
+            if int(rc) != 0:
                 raise RuntimeError(
-                    f"cudaHostRegister failed (rc={rc}, "
+                    f"cudaHostRegister failed (rc={int(rc)}, "
                     f"{cudart.cudaGetErrorString(rc)}) at offset={offset} size={size} "
                     f"(total={total}, chunk_limit={chunk_bytes}); host buffer is not "
                     f"pinned and device transfers may silently return stale data."
@@ -185,14 +201,14 @@ def _cuda_host_unregister_ranges(
 ) -> list[tuple[int, int]]:
     failed_ranges = []
     for ptr, size in reversed(registered_ranges):
-        rc = int(cudart.cudaHostUnregister(ptr))
-        if rc != 0:
+        rc = cudart.cudaHostUnregister(ptr)
+        if int(rc) != 0:
             failed_ranges.append((ptr, size))
             logger.warning(
                 "cudaHostUnregister failed during %s (rc=%d, %s) "
                 "for ptr=%#x size=%d",
                 operation,
-                rc,
+                int(rc),
                 cudart.cudaGetErrorString(rc),
                 ptr,
                 size,
@@ -230,7 +246,10 @@ def alloc_with_host_register(
     Allocate tensor and register host memory with cudaHostRegister.
     CudaHostRegister only applies when pin_memory=True.
     """
-    buffer = allocator.allocate(dims, dtype=dtype, device=device)
+    # cudaHostRegister only pins pages the allocator already faulted in, so the
+    # memory policy has to cover the allocate() call, not the registration.
+    with bind_host_memory_to_node(hicache_numa_node()):
+        buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
     return buffer
@@ -247,8 +266,35 @@ def alloc_with_pin_memory(
     """
     Allocate tensor using PyTorch's built-in pin_memory flag.
     """
-    buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
+    with bind_host_memory_to_node(hicache_numa_node()):
+        buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
     return buffer
+
+
+def make_device_allocator(buffer_device: str):
+    """Build an ALLOC_MEMORY_FUNCS-shaped allocator that lands in VRAM.
+
+    Used by the --hicache-buffer-device gpu pools: the staging tier lives in
+    accelerator memory so a GPUDirect Storage backend can DMA between the pool
+    and the file without a host bounce. The signature mirrors the host
+    allocators so the pool classes call it unchanged, but the host-only
+    arguments are ignored -- ``device`` (the pool keeps its bookkeeping
+    tensors on CPU, so it passes "cpu" here), ``pin_memory`` and ``allocator``
+    (no host pages to pin), and ``registration_granularity_bytes`` (it only
+    chunks cudaHostRegister calls).
+    """
+
+    def alloc_on_device(
+        dims: tuple,
+        dtype: torch.dtype,
+        device: str,
+        pin_memory: bool,
+        allocator: HostTensorAllocator | None,
+        registration_granularity_bytes: int | None = None,
+    ) -> torch.Tensor:
+        return torch.empty(dims, dtype=dtype, device=buffer_device)
+
+    return alloc_on_device
 
 
 ALLOC_MEMORY_FUNCS = defaultdict(

@@ -1,9 +1,12 @@
 import ctypes
+import ctypes.util
+import functools
 import glob
 import logging
 import math
 import multiprocessing
 import os
+import platform
 import random
 import shutil
 import subprocess
@@ -482,3 +485,224 @@ def init_threads_binding(
                 f"Please set proper `--max-total-tokens` to avoid the out-of-memory error."
             )
     return local_omp_cpuid
+
+
+# ---------------------------------------------------------------------------
+# NUMA placement of host allocations (used by the HiCache host KV pool)
+# ---------------------------------------------------------------------------
+
+_MPOL_DEFAULT = 0
+_MPOL_BIND = 2
+
+# set_mempolicy(2) / get_mempolicy(2) numbers per architecture. libnuma exports
+# both as thin wrappers, but going through syscall(2) on libc directly gives us
+# errno (libnuma is loaded without use_errno), so that path is preferred and
+# libnuma is only the fallback.
+_MEMPOLICY_SYSCALL_NRS = {
+    # machine -> (set_mempolicy, get_mempolicy)
+    "x86_64": (238, 239),
+    "aarch64": (237, 236),
+    "ppc64le": (261, 260),
+}
+
+# Width of the nodemask handed to the mempolicy syscalls. The kernel only
+# requires that bits above its own MAX_NUMNODES are zero, so a fixed generous
+# width keeps save/restore symmetric without probing the kernel's config.
+_NODEMASK_BITS = 1024
+_LONG_BITS = ctypes.sizeof(ctypes.c_ulong) * 8
+_NODEMASK_LONGS = _NODEMASK_BITS // _LONG_BITS
+
+
+@functools.lru_cache(maxsize=1)
+def _get_libc():
+    try:
+        return ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _mempolicy_api():
+    """``(set_mempolicy, get_mempolicy, errno_fn)``, or ``None`` if unavailable.
+
+    ``errno_fn`` returns a human-readable reason for the last failure, or an
+    empty string when this platform gives us no errno to read.
+    """
+    libc = _get_libc()
+    nrs = _MEMPOLICY_SYSCALL_NRS.get(platform.machine())
+    if libc is not None and nrs is not None:
+        set_nr, get_nr = nrs
+        syscall = libc.syscall
+        syscall.restype = ctypes.c_long
+
+        def set_mempolicy(mode, nmask, maxnode):
+            ctypes.set_errno(0)
+            return syscall(
+                ctypes.c_long(set_nr),
+                ctypes.c_long(mode),
+                nmask,
+                ctypes.c_ulong(maxnode),
+            )
+
+        def get_mempolicy(mode_ptr, nmask, maxnode):
+            ctypes.set_errno(0)
+            return syscall(
+                ctypes.c_long(get_nr),
+                mode_ptr,
+                nmask,
+                ctypes.c_ulong(maxnode),
+                None,
+                ctypes.c_ulong(0),
+            )
+
+        def errno_reason():
+            err = ctypes.get_errno()
+            return os.strerror(err) if err else ""
+
+        return set_mempolicy, get_mempolicy, errno_reason
+
+    libnuma = get_libnuma()
+    if libnuma is None or not hasattr(libnuma, "set_mempolicy"):
+        return None
+    libnuma.set_mempolicy.restype = ctypes.c_int
+    libnuma.get_mempolicy.restype = ctypes.c_int
+
+    def set_mempolicy(mode, nmask, maxnode):
+        return libnuma.set_mempolicy(ctypes.c_int(mode), nmask, ctypes.c_ulong(maxnode))
+
+    def get_mempolicy(mode_ptr, nmask, maxnode):
+        return libnuma.get_mempolicy(
+            mode_ptr, nmask, ctypes.c_ulong(maxnode), None, ctypes.c_ulong(0)
+        )
+
+    return set_mempolicy, get_mempolicy, lambda: ""
+
+
+def numa_node_count() -> int:
+    """Number of NUMA nodes the kernel exposes (0 when sysfs has no node dir)."""
+    return len(glob.glob("/sys/devices/system/node/node[0-9]*"))
+
+
+def numa_node_free_bytes(node: int) -> Optional[int]:
+    """Free memory on one NUMA node, in bytes. ``None`` when sysfs is unreadable."""
+    try:
+        with open(f"/sys/devices/system/node/node{node}/meminfo") as f:
+            for line in f:
+                # Lines look like: "Node 0 MemFree:      123456 kB"
+                fields = line.split()
+                if len(fields) >= 4 and fields[2] == "MemFree:":
+                    return int(fields[3]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def can_bind_host_memory() -> bool:
+    """Whether this process can steer host allocations onto a NUMA node."""
+    return _mempolicy_api() is not None
+
+
+def capture_mempolicy():
+    """Opaque snapshot of the calling thread's NUMA memory policy.
+
+    ``None`` when the mempolicy syscalls are unavailable, which
+    :func:`use_mempolicy` treats as a pass-through.
+    """
+    api = _mempolicy_api()
+    if api is None:
+        return None
+    _set_fn, get_fn, errno_reason = api
+    mode = ctypes.c_int()
+    mask = (ctypes.c_ulong * _NODEMASK_LONGS)()
+    if get_fn(ctypes.byref(mode), mask, _NODEMASK_BITS) != 0:
+        raise RuntimeError(f"get_mempolicy(2) failed ({errno_reason()}).")
+    return mode.value, mask
+
+
+def _install_mempolicy(policy) -> str:
+    """Apply a captured policy; return "" on success or the failure reason."""
+    set_fn, _get_fn, errno_reason = _mempolicy_api()
+    mode, mask = policy
+    # MPOL_DEFAULT is the one mode that requires an empty nodemask.
+    nmask = None if mode == _MPOL_DEFAULT else mask
+    if set_fn(mode, nmask, _NODEMASK_BITS) != 0:
+        return errno_reason() or f"set_mempolicy(mode={mode}) failed"
+    return ""
+
+
+@contextmanager
+def _mempolicy_window(policy, description: str):
+    """Run this block under `policy`, restoring the thread's previous one after."""
+    saved = capture_mempolicy()
+    reason = _install_mempolicy(policy)
+    if reason:
+        raise RuntimeError(f"Cannot apply {description}: {reason}.")
+    try:
+        yield
+    finally:
+        reason = _install_mempolicy(saved)
+        if reason:
+            logger.warning(
+                "Failed to restore the previous NUMA memory policy (%s); later "
+                "host allocations on this thread keep the policy just applied.",
+                reason,
+            )
+
+
+@contextmanager
+def use_mempolicy(policy):
+    """Run this block under a captured memory policy, then restore.
+
+    A memory policy is per-thread and is inherited only at thread creation, so a
+    worker pool built before the policy was set -- or reused across several --
+    allocates unbound. Any thread that faults pages on the caller's behalf has
+    to install the caller's policy itself; that is what this is for.
+    """
+    if policy is None:
+        yield
+        return
+    with _mempolicy_window(policy, "the caller's NUMA memory policy"):
+        yield
+
+
+@contextmanager
+def bind_host_memory_to_node(node: Optional[int]):
+    """Place host pages faulted inside this block strictly on NUMA ``node``.
+
+    Applies a hard ``MPOL_BIND`` policy to the *calling thread* and restores the
+    policy that was in force before. Restoring means reading the old policy
+    back rather than resetting to ``MPOL_DEFAULT``: the scheduler subprocess may
+    already have been started under ``numactl --membind`` by
+    :func:`configure_subprocess`, and clearing that would silently unpin every
+    later allocation on the thread.
+
+    A memory policy only steers pages at fault time, so callers must pre-fault
+    the allocation inside the block (``MAP_POPULATE`` / ``MADV_POPULATE_WRITE``,
+    or a ``cudaHostAlloc``-style eager allocation) for the binding to stick, and
+    any helper thread doing that faulting needs :func:`use_mempolicy`.
+
+    ``node=None`` is a pass-through, so callers can wrap unconditionally.
+    """
+    if node is None:
+        yield
+        return
+
+    if not 0 <= node < _NODEMASK_BITS:
+        raise ValueError(f"NUMA node {node} is out of range [0, {_NODEMASK_BITS}).")
+
+    if _mempolicy_api() is None:
+        raise RuntimeError(
+            f"Cannot bind host memory to NUMA node {node}: neither syscall(2) on "
+            f"{platform.machine()} nor libnuma provides set_mempolicy(2). Install "
+            "libnuma (e.g. apt-get install libnuma1), or drop the NUMA pin."
+        )
+
+    mask = (ctypes.c_ulong * _NODEMASK_LONGS)()
+    mask[node // _LONG_BITS] = 1 << (node % _LONG_BITS)
+    with _mempolicy_window(
+        (_MPOL_BIND, mask),
+        f"MPOL_BIND on NUMA node {node} -- the node may not exist, may be "
+        "outside this cgroup's cpuset.mems, or set_mempolicy(2) may be blocked "
+        "by seccomp (in docker, try --cap-add SYS_NICE)",
+    ):
+        yield

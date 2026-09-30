@@ -732,6 +732,25 @@ class Envs:
     # Disable with SGLANG_HICACHE_NIXL_USE_DIRECT_IO=0 or via the
     # "use_direct_io": false key in --hicache-storage-backend-extra-config.
     SGLANG_HICACHE_NIXL_USE_DIRECT_IO = EnvBool(True)
+    # Max descriptors in one NIXL transfer. A zero-copy batch of N pages emits
+    # 2N descriptors on non-MLA models (a `_k` and a `_v` file per page), and
+    # cuFile's batch context caps entries at 128 -- so a full STORAGE_BATCH_SIZE
+    # batch overruns GDS/GDS_MT. Transfers are split into chunks of this many
+    # descriptors. Override via "max_xfer_descs" in
+    # --hicache-storage-backend-extra-config.
+    SGLANG_HICACHE_NIXL_MAX_XFER_DESCS = EnvInt(128)
+    # Largest region handed to one NIXL memory registration. cuFile rejects a
+    # cuFileBufRegister above max_direct_io_size_kb (16 MiB default) and the GDS
+    # plugin then silently drops to compat mode, so a device KV pool is
+    # registered in chunks of at most this many bytes. Override via
+    # "max_reg_bytes" in --hicache-storage-backend-extra-config.
+    SGLANG_HICACHE_NIXL_MAX_REG_BYTES = EnvInt(16 * 1024 * 1024)
+    # Path for the per-transfer NIXL trace (JSONL, one record per transfer with
+    # direction, bytes and latency); unset disables tracing. "{rank}"/"{pid}" are
+    # substituted, else the tp rank is appended before the extension, because
+    # each rank's storage threads live in their own process.
+    # Plot with benchmark/hicache/plot_gds_xfer_trace.py.
+    SGLANG_HICACHE_NIXL_XFER_TRACE = EnvStr(None)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
 
     # ===================================================================

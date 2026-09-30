@@ -8936,5 +8936,80 @@ class TestAnchorLockOutcomePolicy(CustomTestCase):
         cache.match_prefix.assert_called_once()
 
 
+class TestWriteBackHostSlotReservation(CustomTestCase):
+    """write_back pins a node's host slot from the D->H launch until its L3
+    write acks. With a storage backend slower than the eviction rate the host
+    pool fills with in-flight nodes that host eviction cannot touch, so the
+    backup fails, the write_back eviction frees no device slots, and
+    alloc_paged_token_slots_extend raises "Prefill out of memory" while
+    reporting a large evictable size. Reserving must drain the backup acks
+    (which release those host locks) before giving up.
+    """
+
+    _TOKENS = 64
+
+    def _cache(self, *, avail, freeable, in_flight, is_write_back=True):
+        cache = mock.MagicMock(spec=UnifiedRadixCache)
+        cache.cache_controller.mem_pool_host.available_size.side_effect = (
+            lambda: self._avail
+        )
+        self._avail = avail
+        self.drained = []
+
+        def evict_host(n):
+            # Nothing is host-evictable while the slots are storage-locked.
+            freed = min(n, self._freeable)
+            self._freeable -= freed
+            self._avail += freed
+            return freed
+
+        self._freeable = freeable
+        cache.evict_host.side_effect = evict_host
+        cache.is_write_back = is_write_back
+        cache.enable_storage = True
+        cache.ongoing_backup = dict.fromkeys(range(in_flight))
+        cache._all_reduce.side_effect = lambda t, op: None
+
+        def drain(*, n_backup, **kwargs):
+            # Acked writes release their host locks, so the slots free up.
+            self.drained.append(n_backup)
+            self._freeable += n_backup * self._TOKENS
+
+        cache._drain_storage_control_queues_impl.side_effect = drain
+        return cache
+
+    def _reserve(self, cache, kv_tokens):
+        return UnifiedRadixCache._reserve_host_slots(cache, kv_tokens)
+
+    def test_drains_backup_acks_when_the_pool_is_storage_locked(self):
+        cache = self._cache(avail=0, freeable=0, in_flight=2)
+        self.assertTrue(self._reserve(cache, self._TOKENS))
+        self.assertEqual(self.drained, [2])
+
+    def test_no_drain_needed_when_the_pool_has_room(self):
+        cache = self._cache(avail=self._TOKENS, freeable=0, in_flight=2)
+        self.assertTrue(self._reserve(cache, self._TOKENS))
+        self.assertEqual(self.drained, [])
+
+    def test_no_drain_needed_when_host_eviction_suffices(self):
+        cache = self._cache(avail=0, freeable=self._TOKENS, in_flight=2)
+        self.assertTrue(self._reserve(cache, self._TOKENS))
+        self.assertEqual(self.drained, [])
+
+    def test_gives_up_when_nothing_is_in_flight(self):
+        # No outstanding write can release a slot, so fall through to the
+        # caller's drop path rather than block on an ack that never arrives.
+        cache = self._cache(avail=0, freeable=0, in_flight=0)
+        self.assertFalse(self._reserve(cache, self._TOKENS))
+        self.assertEqual(self.drained, [])
+
+    def test_write_through_does_not_drain(self):
+        # Only write_back holds the slot across the storage write; a
+        # write_through failure is plain host pressure.
+        cache = self._cache(avail=0, freeable=0, in_flight=2, is_write_back=False)
+        self.assertFalse(self._reserve(cache, self._TOKENS))
+        self.assertEqual(self.drained, [])
+
+
 if __name__ == "__main__":
     unittest.main()

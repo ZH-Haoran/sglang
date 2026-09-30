@@ -16,6 +16,8 @@ _SGLANG_NIXL_CONFIG_KEYS = {
     "l3_cleaner_enabled",
     "l3_cleaner_high_watermark",
     "l3_cleaner_low_watermark",
+    "max_xfer_descs",
+    "max_reg_bytes",
 }
 
 
@@ -45,6 +47,42 @@ class NixlBackendConfig:
         if "use_direct_io" in self.config:
             return bool(self.config["use_direct_io"])
         return envs.SGLANG_HICACHE_NIXL_USE_DIRECT_IO.get()
+
+    def get_max_xfer_descs(self) -> int:
+        """Max descriptors NIXL may carry in a single transfer.
+
+        A zero-copy page batch emits one descriptor per `_k`/`_v` component, so
+        a 128-page batch is 256 descriptors on a non-MLA model. cuFile's batch
+        context holds 128 entries, so GDS/GDS_MT fail the batch ("Error in IO
+        Batch Get Status") unless transfers are split. Reads the top-level
+        ``max_xfer_descs`` config key, else
+        ``SGLANG_HICACHE_NIXL_MAX_XFER_DESCS``.
+        """
+        if "max_xfer_descs" in self.config:
+            value = int(self.config["max_xfer_descs"])
+        else:
+            value = envs.SGLANG_HICACHE_NIXL_MAX_XFER_DESCS.get()
+        if value <= 0:
+            raise ValueError(f"max_xfer_descs must be positive, got {value}")
+        return value
+
+    def get_max_reg_bytes(self) -> int:
+        """Largest region passed to a single NIXL memory registration.
+
+        cuFile rejects a cuFileBufRegister above max_direct_io_size_kb (16 MiB
+        by default) with "R/W shadow buffer memory allocation failed", after
+        which the GDS plugin falls back to compat mode instead of doing GPU
+        DMA. Device KV pools are registered in chunks of at most this size.
+        Reads the top-level ``max_reg_bytes`` config key, else
+        ``SGLANG_HICACHE_NIXL_MAX_REG_BYTES``.
+        """
+        if "max_reg_bytes" in self.config:
+            value = int(self.config["max_reg_bytes"])
+        else:
+            value = envs.SGLANG_HICACHE_NIXL_MAX_REG_BYTES.get()
+        if value <= 0:
+            raise ValueError(f"max_reg_bytes must be positive, got {value}")
+        return value
 
     def get_l3_cleaner_config(self) -> dict:
         """Return typed NIXL FILE L3 cleaner options from top-level config."""

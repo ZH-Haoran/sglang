@@ -34,10 +34,7 @@ from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_budget_bytes,
 )
-from sglang.srt.mem_cache.pool_host.common import (
-    ALLOC_MEMORY_FUNCS,
-    get_allocator_from_storage,
-)
+from sglang.srt.mem_cache.pool_host.common import get_allocator_from_storage
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -83,6 +80,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         *,
         mtp_draft_device_pools: Sequence[MHATokenToKVPool] = (),
         pool_label: str = "kv",
+        buffer_device: str = "cpu",
     ):
         self.mtp_draft_device_pools = tuple(mtp_draft_device_pools)
         self.target_layer_num = device_pool.layer_num
@@ -96,6 +94,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             device,
             allocator_type,
             pool_label=pool_label,
+            buffer_device=buffer_device,
         )
         self.element_dim = self.device_pool.head_num * self.device_pool.head_dim
         # The JIT HiCache kernels also build with hipcc (ROCm): the PTX-only
@@ -186,8 +185,10 @@ class MHATokenToKVPoolHost(HostKVCache):
             raise ValueError(f"Unsupported layout: {self.layout}")
         self.token_stride_size = self.head_num * self.head_dim * self.dtype.itemsize
         self.layout_dim = self.token_stride_size * self.layer_num
+        if self.layout in ("page_first", "page_first_direct"):
+            self.page_stride_bytes = self.page_size * self.layout_dim
 
-        alloc_func = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        alloc_func = self._kv_alloc_func()
         buffer = alloc_func(
             dims,
             dtype=self.dtype,
@@ -209,6 +210,12 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.staging_v_buffer = None
         self.can_use_write_back_jit = False
         if self.layout != "page_first" or (_is_npu or _is_xpu or _is_mps):
+            return
+        if self.on_device:
+            # The staged kernel exists to batch small PCIe writes into one
+            # host-visible chunk. The destination is already device memory, so
+            # staging would add a D2D copy and a second multi-hundred-MB VRAM
+            # allocation; the plain lf->pf path writes straight through.
             return
 
         # The staged write-back JIT kernel builds with hipcc and has a ROCm
@@ -524,7 +531,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         return torch.zeros(
             (2, self.layer_num, self.page_size, self.head_num, self.head_dim),
             dtype=self.dtype,
-            device=self.device,
+            device=self.buffer_device,
             pin_memory=self.pin_memory,
         ).flatten()
 
@@ -792,7 +799,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             )
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
-        alloc_func = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        alloc_func = self._kv_alloc_func()
         self.k_buffer = alloc_func(
             dims,
             dtype=self.dtype,
@@ -1030,6 +1037,13 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
     kernels derive copy sizes from each call's first tensor.
     """
 
+    def _check_device_buffer_budget(self, requested_bytes: int) -> None:
+        raise ValueError(
+            "--hicache-buffer-device gpu does not support asymmetric K/V head "
+            "dims: K and V live in two buffers with different page strides, "
+            "which the single-stride zero-copy descriptor math does not cover."
+        )
+
     def _init_write_back_staging_buffers(self):
         self.staging_page_capacity = 0
         self.staging_token_capacity = 0
@@ -1120,7 +1134,7 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         # shared stride is a bug. Such callers will fail loudly with
         # AttributeError rather than silently use the K stride for V copies.
 
-        alloc_func = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        alloc_func = self._kv_alloc_func()
         k_buffer = alloc_func(
             k_dims,
             dtype=self.dtype,
