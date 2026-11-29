@@ -241,6 +241,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
         self.host_pool_group = None  # set by attach_hybrid_pool_to_unified_cache
+        self.cmmh_runtime = None  # set by init_hicache when a --cmmh-* flag is on
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
@@ -484,6 +485,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
+
+        if self.cache_controller is not None:
+            from sglang.srt.mem_cache.cmmh.runtime import build_cmmh_runtime
+
+            self.cmmh_runtime = build_cmmh_runtime(
+                host_pool_group=self.host_pool_group, memory=get_memory()
+            )
+            self.cache_controller.cmmh_runtime = self.cmmh_runtime
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         self._storage_attachment = StorageAttachment(self)
@@ -2887,6 +2896,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
+        if self.cmmh_runtime is not None:
+            self.cmmh_runtime.tick()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:

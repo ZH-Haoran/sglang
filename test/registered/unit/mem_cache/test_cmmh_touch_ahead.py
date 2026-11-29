@@ -87,5 +87,105 @@ class TestCopyWithLookahead(CustomTestCase):
             )
 
 
+class TestWarmRanges(CustomTestCase):
+    @staticmethod
+    def _ranges(buf: torch.Tensor, starts, length):
+        base = buf.data_ptr()
+        ptrs = torch.tensor([base + s for s in starts], dtype=torch.int64)
+        lens = torch.full((len(starts),), length, dtype=torch.int64)
+        return ptrs, lens
+
+    def test_every_block_of_every_range_is_touched(self):
+        buf = torch.ones(64 * BLOCK, dtype=torch.uint8)
+        starts = [3 * BLOCK + 5, 0, 40 * BLOCK]
+        ptrs, lens = self._ranges(buf, starts, 5 * BLOCK)
+        handle = touch_ahead.warm_ranges(
+            ptrs, lens, torch.tensor([1, 3], dtype=torch.int64), threads=2
+        )
+        checksum = touch_ahead.wait(handle)
+        expected = sum(_blocks_intersected(int(p), 5 * BLOCK) for p in ptrs)
+        self.assertGreaterEqual(checksum, expected)
+
+    def test_segments_finish_and_can_be_awaited(self):
+        buf = torch.ones(256 * BLOCK, dtype=torch.uint8)
+        ptrs, lens = self._ranges(buf, [i * 8 * BLOCK for i in range(32)], 8 * BLOCK)
+        seg_ends = torch.tensor([8, 16, 32], dtype=torch.int64)
+        handle = touch_ahead.warm_ranges(ptrs, lens, seg_ends, threads=3)
+        for seg in range(3):
+            touch_ahead.wait_segment(handle, seg)
+            self.assertTrue(touch_ahead.segment_done(handle, seg))
+        touch_ahead.wait(handle)
+
+    def test_cancel_finishes_the_job_without_touching_the_rest(self):
+        # One thread is kept busy by a big job so the cancelled one never starts.
+        big = torch.ones(1 << 26, dtype=torch.uint8)
+        blocker = touch_ahead.warm(
+            big.data_ptr(), big.numel(), threads=1, unit_bytes=BLOCK, priority=9
+        )
+        buf = torch.ones(64 * BLOCK, dtype=torch.uint8)
+        ptrs, lens = self._ranges(buf, [i * BLOCK for i in range(64)], BLOCK)
+        handle = touch_ahead.warm_ranges(
+            ptrs, lens, torch.tensor([64], dtype=torch.int64), threads=1
+        )
+        touch_ahead.cancel(handle)
+        self.assertTrue(touch_ahead.is_done(handle))
+        stats = touch_ahead.job_stats(handle)
+        self.assertTrue(stats.cancelled)
+        self.assertLess(touch_ahead.wait(handle), 64)
+        touch_ahead.wait(blocker)
+
+    def test_higher_priority_job_overtakes_a_running_one(self):
+        # Resume touches must not queue behind a long warm job.
+        big = torch.ones(1 << 27, dtype=torch.uint8)
+        low = touch_ahead.warm(
+            big.data_ptr(), big.numel(), threads=1, unit_bytes=BLOCK,
+            priority=touch_ahead.PRIORITY_WARM,
+        )
+        buf = torch.ones(16 * BLOCK, dtype=torch.uint8)
+        ptrs, lens = self._ranges(buf, [i * BLOCK for i in range(16)], BLOCK)
+        high = touch_ahead.warm_ranges(
+            ptrs, lens, torch.tensor([16], dtype=torch.int64), threads=1,
+            priority=touch_ahead.PRIORITY_RESUME,
+        )
+        touch_ahead.wait(high)
+        self.assertFalse(touch_ahead.is_done(low))
+        touch_ahead.cancel(low)
+        touch_ahead.wait(low)
+
+    def test_malformed_segments_are_rejected(self):
+        buf = torch.ones(4 * BLOCK, dtype=torch.uint8)
+        ptrs, lens = self._ranges(buf, [0, BLOCK], BLOCK)
+        with self.assertRaises(Exception):
+            touch_ahead.warm_ranges(ptrs, lens, torch.tensor([1], dtype=torch.int64), threads=1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestStreamWait(CustomTestCase):
+    def test_stream_waits_for_its_segment(self):
+        # Never-written memory: every 4 KiB touch is a page fault, so the
+        # blocker keeps the single worker busy for a while.
+        big = torch.empty(1 << 32, dtype=torch.uint8)
+        blocker = touch_ahead.warm(
+            big.data_ptr(), big.numel(), threads=1, unit_bytes=BLOCK, priority=9
+        )
+        buf = torch.ones(16 * BLOCK, dtype=torch.uint8)
+        ptrs = torch.tensor([buf.data_ptr() + i * BLOCK for i in range(16)])
+        lens = torch.full((16,), BLOCK, dtype=torch.int64)
+        handle = touch_ahead.warm_ranges(
+            ptrs, lens, torch.tensor([16], dtype=torch.int64), threads=1
+        )
+        stream = torch.cuda.Stream()
+        touch_ahead.enqueue_stream_wait(handle, 0, stream)
+        done = torch.cuda.Event()
+        done.record(stream)
+        self.assertFalse(touch_ahead.is_done(handle))
+        self.assertFalse(done.query())
+        touch_ahead.cancel(blocker)
+        done.synchronize()
+        self.assertTrue(touch_ahead.is_done(handle))
+        touch_ahead.wait(handle)
+        touch_ahead.wait(blocker)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2779,6 +2779,21 @@ class ServerArgs:
         "pools, i.e. the existing behavior.",
         NS("memory"),
     ] = None
+    cmmh_touch_threads: A[
+        int,
+        "CPU threads that touch the HiCache KV host pages of every load-back "
+        "one layer ahead of the H2D copy, for a KV host pool on a CXL "
+        "memory-semantic SSD (CMM-H) whose reads miss its device cache. "
+        "0 disables touch-ahead.",
+        NS("memory"),
+    ] = 0
+    cmmh_touch_cpu_node: A[
+        Optional[int],
+        "NUMA node whose CPUs run the CMM-H touch-ahead threads (the socket "
+        "the device hangs off, not its CPU-less memory node). Unset means the "
+        "threads are not pinned.",
+        NS("memory"),
+    ] = 0
     hicache_write_policy: A[
         str,
         Arg(

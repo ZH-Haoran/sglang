@@ -410,6 +410,8 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        # CMM-H host-side runtime (mem_cache/cmmh); attached by the tree cache.
+        self.cmmh_runtime = None
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -989,12 +991,21 @@ class HiCacheController:
                 self.load_fence_stream
             )
 
+        transfers = self._l2_load_transfers(host_indices, device_indices, pool_transfers)
+        before_layer = None
+        if self.cmmh_runtime is not None:
+            transfers, before_layer = self.cmmh_runtime.prepare_load(
+                transfers, layer_num=self.layer_num
+            )
         completion = self.l2_transfer_engine.submit_host_to_device(
-            self._l2_load_transfers(host_indices, device_indices, pool_transfers),
+            transfers,
             start_event=producer_event.start_event,
             on_layer_done=producer_event.complete,
+            before_layer=before_layer,
             layer_num=self.layer_num,
         )
+        if self.cmmh_runtime is not None:
+            self.cmmh_runtime.note_load_submitted(completion.finish_event)
 
         self.ack_load_queue.append(
             HiCacheAck(

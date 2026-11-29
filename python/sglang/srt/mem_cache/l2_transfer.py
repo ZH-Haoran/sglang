@@ -78,6 +78,7 @@ class L2TransferEngine:
         layer_num: int,
         start_event=None,
         on_layer_done=None,
+        before_layer=None,
     ) -> TransferCompletion:
         start_event = self._start_event(start_event)
         ack_start, ack_finish, timing_enabled = make_timing_event_pair()
@@ -86,6 +87,8 @@ class L2TransferEngine:
             start_event.wait(self.host_to_device_stream)
             ack_start.record()
             for layer_id in range(layer_num):
+                if before_layer is not None:
+                    before_layer(layer_id)
                 for transfer in transfers:
                     local_layer_id = (
                         transfer.layer_mapper(layer_id)
