@@ -14,6 +14,7 @@ limitations under the License.
 """
 
 
+import json
 import logging
 import threading
 import time
@@ -40,6 +41,7 @@ from sglang.srt.layers.dp_attention import (
     get_attention_dp_rank,
     is_dp_attention_enabled,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
@@ -51,17 +53,53 @@ device_module = get_device_module()
 
 
 class LayerLoadingEvent:
-    def __init__(self, num_layers: int):
+    def __init__(self, num_layers: int, trace: bool = False):
         self._num_layers = num_layers
-        self.load_events = [device_module.Event() for _ in range(num_layers)]
-        self.start_event = device_module.Event()  # start event on controller stream
+        self.trace = trace
+        kwargs = {"enable_timing": True} if trace else {}
+        self.load_events = [device_module.Event(**kwargs) for _ in range(num_layers)]
+        # start event on controller stream
+        self.start_event = device_module.Event(**kwargs)
+        # Compute-stream events per layer: (reached the wait, passed the wait).
+        self.consumer_events: dict[int, tuple] = {}
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
         self.load_events[layer_index].record()
 
     def wait(self, layer_index: int):
+        if not self.trace or layer_index in self.consumer_events:
+            device_module.current_stream().wait_event(self.load_events[layer_index])
+            return
+        reached = device_module.Event(enable_timing=True)
+        passed = device_module.Event(enable_timing=True)
+        reached.record()
         device_module.current_stream().wait_event(self.load_events[layer_index])
+        passed.record()
+        self.consumer_events[layer_index] = (reached, passed)
+
+    def dump_trace(self) -> None:
+        """Log and clear the timestamps of the last traced load, if any."""
+        if not self.consumer_events:
+            return
+        last = max(self.consumer_events)
+        self.consumer_events[last][1].synchronize()
+        self.finish_event.synchronize()
+        start = self.start_event
+        record = {
+            "load_done_ms": [
+                round(start.elapsed_time(ev), 3) for ev in self.load_events
+            ],
+            "compute": {
+                layer: [
+                    round(start.elapsed_time(reached), 3),
+                    round(start.elapsed_time(passed), 3),
+                ]
+                for layer, (reached, passed) in sorted(self.consumer_events.items())
+            },
+        }
+        logger.info("HICACHE_LAYER_LOAD_TRACE %s", json.dumps(record))
+        self.consumer_events = {}
 
     @property
     def finish_event(self):
@@ -73,7 +111,10 @@ class LayerDoneCounter:
         self.num_layers = num_layers
         # extra producer and consumer counters for overlap mode
         self.num_counters = 3
-        self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
+        trace = envs.SGLANG_HICACHE_LAYER_LOAD_TRACE.get()
+        self.events = [
+            LayerLoadingEvent(num_layers, trace=trace) for _ in range(self.num_counters)
+        ]
         self.producer_index = -1
         self.consumer_index = -1
 
@@ -87,6 +128,8 @@ class LayerDoneCounter:
         return self.producer_index
 
     def set_consumer(self, index: int):
+        if self.consumer_index >= 0:
+            self.events[self.consumer_index].dump_trace()
         self.consumer_index = index
 
     def wait_until(self, threshold: int):

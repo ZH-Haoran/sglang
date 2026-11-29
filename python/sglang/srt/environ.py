@@ -751,6 +751,10 @@ class Envs:
     # each rank's storage threads live in their own process.
     # Plot with benchmark/hicache/plot_gds_xfer_trace.py.
     SGLANG_HICACHE_NIXL_XFER_TRACE = EnvStr(None)
+    # Debug: log per-layer HiCache host->device load-done and compute wait
+    # timestamps (GPU events, ms from load start) for every layer-wise load.
+    # Adds a sync per traced load; not for performance runs.
+    SGLANG_HICACHE_LAYER_LOAD_TRACE = EnvBool(False)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
 
     # ===================================================================
