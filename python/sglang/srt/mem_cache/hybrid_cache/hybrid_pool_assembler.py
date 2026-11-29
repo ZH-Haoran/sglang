@@ -185,6 +185,30 @@ def _split_hicache_size(
     )
 
 
+def _hybrid_mamba_host_sizes(
+    kv_pools: tuple[Any, ...], mamba_pool: Any
+) -> tuple[tuple[Optional[float], ...], float]:
+    """Host sizes in GB for the KV pools and the Mamba pool of a hybrid stack.
+
+    A KV size of None means "size from --hicache-ratio"; a Mamba size of 0 means
+    the same for MambaPoolHost.
+    """
+    memory = get_memory()
+    if memory.hicache_mamba_size is not None:
+        kv_sizes = (
+            _split_hicache_size(memory.hicache_size, kv_pools)
+            if memory.hicache_size > 0
+            else (None,) * len(kv_pools)
+        )
+        return kv_sizes, memory.hicache_mamba_size
+    if memory.hicache_size > 0:
+        *kv_sizes, mamba_size = _split_hicache_size(
+            memory.hicache_size, (*kv_pools, mamba_pool)
+        )
+        return tuple(kv_sizes), mamba_size
+    return (None,) * len(kv_pools), 0
+
+
 def build_pool_entry(
     *,
     name: PoolName,
@@ -727,11 +751,7 @@ def build_hybrid_mamba_stack(
     mtp_draft_device_pools = tuple(
         pool.full_kv_pool for pool in params.mtp_draft_device_pools
     )
-    kv_host_size, mamba_host_size = None, 0
-    if get_memory().hicache_size > 0:
-        kv_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (kv_pool, mamba_pool)
-        )
+    (kv_host_size,), mamba_host_size = _hybrid_mamba_host_sizes((kv_pool,), mamba_pool)
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,
         page_size=params.page_size,
@@ -828,11 +848,9 @@ def build_hybrid_mamba_swa_stack(
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
     mamba_allocator = params.req_to_token_pool.mamba_allocator
-    kv_host_size, swa_host_size, mamba_host_size = None, None, 0
-    if get_memory().hicache_size > 0:
-        kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
-        )
+    (kv_host_size, swa_host_size), mamba_host_size = _hybrid_mamba_host_sizes(
+        (full_kv_pool, swa_kv_pool), mamba_pool
+    )
     kv_host_pool = build_kv_host_pool(
         kv_pool=full_kv_pool,
         page_size=page_size,

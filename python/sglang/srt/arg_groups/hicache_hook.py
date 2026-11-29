@@ -37,6 +37,7 @@ def handle_hicache(server_args: Any):
     validate_hicache_host_memory_mode(server_args)
     validate_hicache_buffer_device(server_args)
     validate_hicache_numa_node(server_args)
+    validate_hicache_mamba_size(server_args)
 
     # Step 1: Initial layout-io compatibility normalization.
     resolve_layout_io_compatibility(server_args)
@@ -117,6 +118,19 @@ def validate_hicache_buffer_device(server_args: Any):
             "--hicache-buffer-device gpu requires --hicache-mem-layout "
             "page_first or page_first_direct; got "
             f"{cfg.hicache_mem_layout!r}."
+        )
+
+
+def validate_hicache_mamba_size(server_args: Any):
+    """Reject a non-positive --hicache-mamba-size.
+
+    MambaPoolHost reads a size of 0 as "derive from --hicache-ratio", which
+    would silently undo the explicit per-pool split.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.hicache_mamba_size is not None and cfg.hicache_mamba_size <= 0:
+        raise ValueError(
+            f"--hicache-mamba-size must be positive; got {cfg.hicache_mamba_size}."
         )
 
 

@@ -117,9 +117,11 @@ class MambaPoolHost(HostKVCache):
                 f"size of the hierarchical cache."
             )
         logger.info(
-            "Allocating %.2f GB host memory for hierarchical Mamba cache "
-            "(layout=%s, NUMA node %s).",
+            "Allocating %.2f GB host memory for hierarchical Mamba cache: "
+            "%d state slots of %.2f MB (layout=%s, NUMA node %s).",
             requested_bytes / 1e9,
+            self.size,
+            self.size_per_token / 1e6,
             self.layout,
             "unpinned" if self.numa_node is None else self.numa_node,
         )

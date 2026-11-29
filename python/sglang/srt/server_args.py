@@ -2770,6 +2770,15 @@ class ServerArgs:
         "The size of host KV cache memory pool in gigabytes. Overrides --hicache-ratio in either host memory mode.",
         NS("memory"),
     ] = 0
+    hicache_mamba_size: A[
+        Optional[float],
+        "Size in gigabytes of the HiCache host Mamba/linear-attention state "
+        "pool of a hybrid model. When set, --hicache-size (or --hicache-ratio) "
+        "sizes only the KV host pool(s). Unset means --hicache-size is split "
+        "across the KV and Mamba host pools in proportion to their device "
+        "pools, i.e. the existing behavior.",
+        NS("memory"),
+    ] = None
     hicache_write_policy: A[
         str,
         Arg(
