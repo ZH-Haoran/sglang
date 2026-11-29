@@ -99,6 +99,7 @@ class TestNixlXferDescChunking(CustomTestCase):
         backend = HiCacheNixl.__new__(HiCacheNixl)
         backend._pool_mem_type = mem_type
         backend._max_xfer_descs = max_descs
+        backend._tracer = None
         backend.agent = MagicMock()
         backend.registry = MagicMock()
         backend._xfer_and_wait = lambda host, storage, direction: True
