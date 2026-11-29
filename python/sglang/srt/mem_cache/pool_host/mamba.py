@@ -60,6 +60,10 @@ class MambaPoolHost(HostKVCache):
         self.layout = layout
         self.pin_memory = pin_memory
         self.device = device
+        # HostPoolGroup requires every entry to report its buffer placement;
+        # the Mamba pool has no --hicache-buffer-device gpu path.
+        self.buffer_device = "cpu"
+        self.on_device = False
         self.allocator = get_allocator_from_storage(allocator_type)
         self.num_mamba_layers = device_pool.num_mamba_layers
 
