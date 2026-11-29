@@ -118,6 +118,39 @@ def hicache_numa_node() -> Optional[int]:
     return get_memory().hicache_numa_node
 
 
+def hicache_mamba_numa_node() -> Optional[int]:
+    """NUMA node the host Mamba state pool is pinned to, or ``None``.
+
+    ``--hicache-mamba-numa-node`` overrides the KV pin for the Mamba pool only;
+    when it is unset the Mamba pool follows ``--hicache-numa-node`` exactly as
+    before the flag existed.
+    """
+    if not get_context().is_config_namespace_published("memory"):
+        return None
+    node = get_memory().hicache_mamba_numa_node
+    return hicache_numa_node() if node is None else node
+
+
+class _NumaNodeFromConfig:
+    """Sentinel: take the pin from ``--hicache-numa-node``.
+
+    Distinct from ``None``, which is a valid explicit value meaning "unpinned".
+    """
+
+    def __repr__(self) -> str:
+        return "NUMA_NODE_FROM_CONFIG"
+
+
+NUMA_NODE_FROM_CONFIG = _NumaNodeFromConfig()
+
+
+def resolve_numa_node(numa_node) -> Optional[int]:
+    """Map an allocator's ``numa_node`` argument to the node to bind, if any."""
+    if numa_node is NUMA_NODE_FROM_CONFIG:
+        return hicache_numa_node()
+    return numa_node
+
+
 def get_allocator_type() -> str:
     """The host-allocator kind the published HiCache configuration asks for."""
 
@@ -241,14 +274,18 @@ def alloc_with_host_register(
     pin_memory: bool,
     allocator: HostTensorAllocator,
     registration_granularity_bytes: int | None = None,
+    numa_node=NUMA_NODE_FROM_CONFIG,
 ) -> torch.Tensor:
     """
     Allocate tensor and register host memory with cudaHostRegister.
     CudaHostRegister only applies when pin_memory=True.
+
+    ``numa_node`` defaults to the ``--hicache-numa-node`` pin; pools with their
+    own pin (the Mamba pool) pass it explicitly, ``None`` meaning unpinned.
     """
     # cudaHostRegister only pins pages the allocator already faulted in, so the
     # memory policy has to cover the allocate() call, not the registration.
-    with bind_host_memory_to_node(hicache_numa_node()):
+    with bind_host_memory_to_node(resolve_numa_node(numa_node)):
         buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
@@ -262,11 +299,12 @@ def alloc_with_pin_memory(
     pin_memory: bool,
     allocator: None,
     registration_granularity_bytes: int | None = None,
+    numa_node=NUMA_NODE_FROM_CONFIG,
 ) -> torch.Tensor:
     """
     Allocate tensor using PyTorch's built-in pin_memory flag.
     """
-    with bind_host_memory_to_node(hicache_numa_node()):
+    with bind_host_memory_to_node(resolve_numa_node(numa_node)):
         buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
     return buffer
 
@@ -280,8 +318,8 @@ def make_device_allocator(buffer_device: str):
     allocators so the pool classes call it unchanged, but the host-only
     arguments are ignored -- ``device`` (the pool keeps its bookkeeping
     tensors on CPU, so it passes "cpu" here), ``pin_memory`` and ``allocator``
-    (no host pages to pin), and ``registration_granularity_bytes`` (it only
-    chunks cudaHostRegister calls).
+    (no host pages to pin), ``registration_granularity_bytes`` (it only
+    chunks cudaHostRegister calls) and ``numa_node`` (no host pages to bind).
     """
 
     def alloc_on_device(
@@ -291,6 +329,7 @@ def make_device_allocator(buffer_device: str):
         pin_memory: bool,
         allocator: HostTensorAllocator | None,
         registration_granularity_bytes: int | None = None,
+        numa_node=NUMA_NODE_FROM_CONFIG,
     ) -> torch.Tensor:
         return torch.empty(dims, dtype=dtype, device=buffer_device)
 

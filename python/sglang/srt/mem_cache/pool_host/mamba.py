@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
+    hicache_mamba_numa_node,
 )
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -64,6 +65,9 @@ class MambaPoolHost(HostKVCache):
         # the Mamba pool has no --hicache-buffer-device gpu path.
         self.buffer_device = "cpu"
         self.on_device = False
+        # NUMA node the state pages are confined to (--hicache-mamba-numa-node,
+        # else --hicache-numa-node); None when unpinned.
+        self.numa_node = hicache_mamba_numa_node()
         self.allocator = get_allocator_from_storage(allocator_type)
         self.num_mamba_layers = device_pool.num_mamba_layers
 
@@ -100,18 +104,24 @@ class MambaPoolHost(HostKVCache):
             )
 
         requested_bytes = self.size * self.size_per_token
-        available_bytes = host_memory_budget_bytes()
+        available_bytes = host_memory_budget_bytes(self.numa_node)
         if requested_bytes > available_bytes:
+            where = (
+                f" on NUMA node {self.numa_node}" if self.numa_node is not None else ""
+            )
             raise ValueError(
-                f"Not enough host memory available. Requesting "
+                f"Not enough host memory available{where} for the Mamba pool. "
+                f"Requesting "
                 f"{requested_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free. Please reduce the "
                 f"size of the hierarchical cache."
             )
         logger.info(
-            "Allocating %.2f GB host memory for hierarchical Mamba cache (layout=%s).",
+            "Allocating %.2f GB host memory for hierarchical Mamba cache "
+            "(layout=%s, NUMA node %s).",
             requested_bytes / 1e9,
             self.layout,
+            "unpinned" if self.numa_node is None else self.numa_node,
         )
 
         self.temporal_device_ptrs = torch.tensor(
@@ -153,6 +163,7 @@ class MambaPoolHost(HostKVCache):
                 registration_granularity_bytes=(
                     int(np.prod(dims[1:])) * dtype.itemsize
                 ),
+                numa_node=self.numa_node,
             )
 
         if self.layout in ["page_first", "page_first_direct"]:

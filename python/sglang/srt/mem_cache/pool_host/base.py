@@ -13,10 +13,12 @@ from sglang.srt.distributed.parallel_state import get_world_group
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    NUMA_NODE_FROM_CONFIG,
     _cuda_host_unregister,
     get_allocator_from_storage,
     hicache_numa_node,
     make_device_allocator,
+    resolve_numa_node,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_hip
@@ -52,7 +54,7 @@ def ranks_per_host() -> int:
     return max(world_group.world_size // get_parallel().nnodes, 1)
 
 
-def host_memory_budget_bytes() -> int:
+def host_memory_budget_bytes(numa_node=NUMA_NODE_FROM_CONFIG) -> int:
     """Host RAM this rank may claim for a HiCache pool.
 
     psutil reports the whole machine, so co-located ranks each see the same free
@@ -63,8 +65,11 @@ def host_memory_budget_bytes() -> int:
     budget is the node's free memory instead of the machine's. The same
     ranks_per_host split applies: the pin is one global setting, so every
     co-located rank claims the same node.
+
+    ``numa_node`` defaults to the ``--hicache-numa-node`` pin; a pool with its
+    own pin (the Mamba pool under --hicache-mamba-numa-node) passes it here.
     """
-    numa_node = hicache_numa_node()
+    numa_node = resolve_numa_node(numa_node)
     free = None
     if numa_node is not None:
         free = numa_node_free_bytes(numa_node)

@@ -121,24 +121,33 @@ def validate_hicache_buffer_device(server_args: Any):
 
 
 def validate_hicache_numa_node(server_args: Any):
-    """Reject a NUMA pin this host or this pool shape cannot honor."""
-    from sglang.srt.utils.numa_utils import bind_host_memory_to_node, numa_node_count
+    """Reject a NUMA pin this host or this pool shape cannot honor.
 
+    Checks both --hicache-numa-node (KV pool) and --hicache-mamba-numa-node
+    (Mamba state pool); each pin is validated on its own.
+    """
     cfg = resolving_view(server_args)
-    node = cfg.hicache_numa_node
-    if node is None:
-        return
+    for flag, node in (
+        ("--hicache-numa-node", cfg.hicache_numa_node),
+        ("--hicache-mamba-numa-node", cfg.hicache_mamba_numa_node),
+    ):
+        if node is not None:
+            _validate_one_hicache_numa_pin(cfg, flag, node)
+
+
+def _validate_one_hicache_numa_pin(cfg: Any, flag: str, node: int):
+    from sglang.srt.utils.numa_utils import bind_host_memory_to_node, numa_node_count
 
     if cfg.hicache_buffer_device != "cpu":
         raise ValueError(
-            "--hicache-numa-node pins host pages, but --hicache-buffer-device "
+            f"{flag} pins host pages, but --hicache-buffer-device "
             f"{cfg.hicache_buffer_device!r} keeps the pool in device memory. "
             "Drop one of the two."
         )
     node_count = numa_node_count()
     if node < 0 or (node_count and node >= node_count):
         raise ValueError(
-            f"--hicache-numa-node {node} is not a NUMA node on this host; it "
+            f"{flag} {node} is not a NUMA node on this host; it "
             f"exposes {node_count} node(s) under /sys/devices/system/node."
         )
     # Apply and immediately restore the policy: a pin rejected by seccomp or by
@@ -148,9 +157,7 @@ def validate_hicache_numa_node(server_args: Any):
         with bind_host_memory_to_node(node):
             pass
     except RuntimeError as exc:
-        raise ValueError(
-            f"--hicache-numa-node {node} cannot be applied: {exc}"
-        ) from exc
+        raise ValueError(f"{flag} {node} cannot be applied: {exc}") from exc
 
 
 def resolve_hicache_dcp_compatibility(server_args: Any):

@@ -2751,6 +2751,15 @@ class ServerArgs:
         "(see --numa-node).",
         NS("memory"),
     ] = None
+    hicache_mamba_numa_node: A[
+        Optional[int],
+        "Pin the HiCache host Mamba/linear-attention state pool to its own "
+        "NUMA node, separately from the KV pool pinned by --hicache-numa-node "
+        "(e.g. recurrent state on local DDR, attention KV on a CXL node). Same "
+        "MPOL_BIND semantics as --hicache-numa-node. Unset means the Mamba "
+        "pool follows --hicache-numa-node, i.e. the existing behavior.",
+        NS("memory"),
+    ] = None
     hicache_ratio: A[
         Optional[float],
         "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
