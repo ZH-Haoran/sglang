@@ -323,6 +323,10 @@ class CmmhRuntime:
         if self.warm is not None:
             self.warm.on_request_arrival(session_id)
 
+    def on_device_evicted(self) -> None:
+        if self.warm is not None:
+            self.warm.on_device_evicted()
+
     def on_hint(self, **kwargs) -> None:
         if self.warm is None:
             logger.warning("session hint ignored: --cmmh-warm-predictor is not set")

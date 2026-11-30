@@ -21,6 +21,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
         cache.is_swa_enabled = False
         cache.cache_controller = None
+        cache.cmmh_runtime = None
         cache.metrics_collector = None
         cache.tree_core = MagicMock()
 
@@ -88,6 +89,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
         cache.is_swa_enabled = False
         cache.cache_controller = None
+        cache.cmmh_runtime = None
         cache.metrics_collector = None
         cache.tree_core = MagicMock()
         cache.token_to_kv_pool_allocator = MagicMock()

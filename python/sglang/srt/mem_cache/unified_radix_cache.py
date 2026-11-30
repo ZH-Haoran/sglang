@@ -634,6 +634,8 @@ class UnifiedRadixCache(BasePrefixCache):
             tracker,
             available_size_targets=available_size_targets,
         )
+        if self.cmmh_runtime is not None and tracker[BASE_COMPONENT_TYPE] > 0:
+            self.cmmh_runtime.on_device_evicted()
 
         if (
             self.cache_controller is not None

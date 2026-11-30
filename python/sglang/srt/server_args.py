@@ -2819,8 +2819,10 @@ class ServerArgs:
         Arg(
             help="Warm paused sessions' KV host pages into the CMM-H device cache "
             "ahead of their predicted resume, from POST /session_hint. "
-            "oracle: the hint's expected_resume_s; quantile: a per-tool-type "
-            "p50 table (--cmmh-warm-quantile-table); reactive: warm only when "
+            "A paused session becomes eligible when its pages are evicted from the GPU. "
+            "oracle: the hint's expected_resume_s; quantile: per-tool-type gap "
+            "quantiles (--cmmh-warm-quantile-table), re-predicted from the next one "
+            "when overdue; reactive: warm only when "
             "the tool reports done or the next request arrives. Needs "
             "--cmmh-touch-threads > 0. Unset disables warming.",
             choices=["oracle", "quantile", "reactive"],
@@ -2829,8 +2831,9 @@ class ServerArgs:
     ] = None
     cmmh_warm_quantile_table: A[
         Optional[str],
-        "JSON file mapping tool type to predicted seconds until resume "
-        '({"p50_s": {"Bash": 2.1, ..., "_default": 5.0}}) for the quantile predictor.',
+        "JSON file mapping tool type to increasing quantiles of the seconds until resume "
+        '({"q_s": {"Bash": [p50, p75, p90, p99], ..., "_default": [...]}}; a p50-only '
+        '{"p50_s": {"Bash": 2.1, ...}} gives one level) for the quantile predictor.',
         NS("memory"),
     ] = None
     cmmh_warm_budget: A[
@@ -2852,7 +2855,8 @@ class ServerArgs:
     ] = 2.0
     cmmh_warm_expire: A[
         float,
-        "Seconds past its predicted resume after which a warmed session stops counting against the warm budget.",
+        "Seconds past its last predicted resume (the last quantile; the only one for oracle) after which a "
+        "session is given up: it stops counting against the warm budget and is not warmed again until it resumes.",
         NS("memory"),
     ] = 30.0
     hicache_write_policy: A[
