@@ -2835,9 +2835,11 @@ class ServerArgs:
     ] = None
     cmmh_warm_budget: A[
         float,
-        "GiB of warmed-but-not-yet-resumed KV the warm scheduler may hold in the CMM-H device cache.",
+        "GiB of warmed-but-not-yet-resumed KV the warm scheduler may hold in "
+        "the CMM-H device cache. The default is half the ~64 GiB effective "
+        "device cache measured on gnr2.",
         NS("memory"),
-    ] = 16
+    ] = 32
     cmmh_warm_rate: A[
         float,
         "Assumed warm rate in GB/s; a session starts warming bytes / rate + --cmmh-warm-lead-extra seconds before its predicted resume.",

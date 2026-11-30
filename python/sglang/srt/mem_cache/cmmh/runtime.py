@@ -46,7 +46,7 @@ class CmmhConfig(msgspec.Struct, frozen=True, kw_only=True):
     write_buffer_numa_node: Optional[int] = 0
     warm_predictor: Optional[str] = None
     warm_quantile_table: Optional[str] = None
-    warm_budget_bytes: int = 16 << 30
+    warm_budget_bytes: int = 32 << 30
     warm_rate_bytes_per_s: float = 2e9
     warm_lead_extra_s: float = 2.0
     warm_expire_s: float = 30.0
