@@ -260,6 +260,10 @@ class HostKVCache(abc.ABC):
         self.kv_buffer = self.init_kv_buffer()
         self.fd = getattr(self.allocator, "fd", None)
 
+        # Called with the freed token slots (CPU) before they can be reused,
+        # or with None when clear() frees all of them; the CMM-H write
+        # buffer drops its staged copies here.
+        self.free_listener = None
         # A lock for synchronized operations on memory allocation and state transitions.
         self.lock = threading.RLock()
         self.clear()
@@ -431,6 +435,8 @@ class HostKVCache(abc.ABC):
 
     @synchronized
     def clear(self):
+        if self.free_listener is not None:
+            self.free_listener(None)
         # Initialize memory states and tracking structures.
         self.mem_state = torch.zeros(
             (self.logical_size,), dtype=torch.uint8, device=self.device
@@ -514,6 +520,8 @@ class HostKVCache(abc.ABC):
             f"Double-free detected: slots not currently allocated: "
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
+        if self.free_listener is not None:
+            self.free_listener(indices_cpu)
         self.slot_used[indices_cpu] = False
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)

@@ -868,9 +868,12 @@ class HiCacheController:
         host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
 
-        completion = self.l2_transfer_engine.submit_device_to_host(
-            self._l2_transfers(host_indices, device_indices, pool_transfers)
-        )
+        transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+        if self.cmmh_runtime is not None:
+            transfers = self.cmmh_runtime.prepare_backup(transfers, node_ids=op.node_ids)
+        completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+        if self.cmmh_runtime is not None:
+            self.cmmh_runtime.note_backup_submitted(completion.finish_event)
 
         self.ack_write_queue.append(
             HiCacheAck(

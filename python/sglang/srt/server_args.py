@@ -2794,6 +2794,26 @@ class ServerArgs:
         "threads are not pinned.",
         NS("memory"),
     ] = 0
+    cmmh_write_buffer_size: A[
+        float,
+        "Size in GiB of a DDR write buffer in front of the HiCache KV host "
+        "pool: backups land there and a background flusher copies them to "
+        "the pool, rate-capped by --cmmh-flush-rate and paused while a "
+        "load-back is in flight (forced at the cap when the buffer is 90%% "
+        "full). Loads of unflushed pages read the buffer. Needs --hicache-io-"
+        "backend direct and --hicache-mem-layout page_first_direct. 0 disables.",
+        NS("memory"),
+    ] = 0
+    cmmh_flush_rate: A[
+        float,
+        "Upper bound in GB/s on the rate the CMM-H write buffer flushes to the KV host pool.",
+        NS("memory"),
+    ] = 0.25
+    cmmh_write_buffer_numa_node: A[
+        Optional[int],
+        "NUMA node the CMM-H write buffer is allocated on (DDR). Unset means unpinned.",
+        NS("memory"),
+    ] = 0
     hicache_write_policy: A[
         str,
         Arg(
