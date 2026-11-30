@@ -212,6 +212,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         op = CacheOperation(_indices(0, 4), _indices(4, 8), 7)
         op.pool_transfers = [transfer]
         controller = mock.Mock(spec=HybridCacheController)
+        controller.cmmh_runtime = None
         controller.load_queue = [op, op]
         controller.layer_done_counter = mock.MagicMock()
         controller.layer_done_counter.update_producer.return_value = 0
@@ -285,6 +286,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
     def test_packed_draft_load_is_flattened_into_l2_transfers(self):
         host_pool = mock.Mock()
         controller = HybridCacheController.__new__(HybridCacheController)
+        controller.cmmh_runtime = None
         entry = PoolEntry(
             name=PoolName.KV,
             host_pool=host_pool,
@@ -359,6 +361,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             pool_transfers=[transfer],
         )
         controller = HybridCacheController.__new__(HybridCacheController)
+        controller.cmmh_runtime = None
         controller.io_backend = "kernel"
         controller.mem_pool_host = host_group
         controller.move_indices = mock.Mock(
@@ -915,6 +918,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         captured = []
 
         controller = HybridCacheController.__new__(HybridCacheController)
+        controller.cmmh_runtime = None
         controller.write_queue = [
             CacheOperation(
                 host_indices=_indices(0, 4),
@@ -962,6 +966,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             ],
         )
         controller = HybridCacheController.__new__(HybridCacheController)
+        controller.cmmh_runtime = None
         controller.write_queue = [op]
         controller.io_backend = "kernel"
         controller.mem_pool_host = _host_group_stub(
@@ -992,6 +997,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 captured["host_indices"] = host_indices
 
         controller = HiCacheController.__new__(HiCacheController)
+        controller.cmmh_runtime = None
         controller.write_queue = [
             CacheOperation(
                 host_indices=_indices(0, 4),
@@ -1034,6 +1040,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             node_id=1,
         )
         controller = HiCacheController.__new__(HiCacheController)
+        controller.cmmh_runtime = None
         controller.write_queue = [op]
         controller.io_backend = "kernel"
         controller.mem_pool_host = FakeHostPool()

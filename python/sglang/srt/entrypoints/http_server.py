@@ -119,6 +119,7 @@ from sglang.srt.managers.io_struct import (
     AttachHiCacheStorageReqInput,
     CheckWeightsReqInput,
     CloseSessionReqInput,
+    SessionHintReqInput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
@@ -1601,6 +1602,18 @@ async def close_session(obj: Annotated[CloseSessionReqInput, Body()], request: R
     """Close the session."""
     try:
         await _global_state.tokenizer_manager.close_session(obj, request)
+        return Response(status_code=200)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+@app.api_route("/session_hint", methods=["POST"])
+async def session_hint(obj: Annotated[SessionHintReqInput, Body()], request: Request):
+    """Tell the KV warm scheduler a session paused on a tool call or its tool returned."""
+    try:
+        if obj.event not in ("pause", "tool_done"):
+            raise ValueError(f"event must be 'pause' or 'tool_done', got {obj.event!r}")
+        await _global_state.tokenizer_manager.session_hint(obj, request)
         return Response(status_code=200)
     except Exception as e:
         return _create_error_response(e)

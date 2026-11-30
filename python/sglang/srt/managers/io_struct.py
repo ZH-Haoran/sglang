@@ -2173,6 +2173,20 @@ class CloseSessionReqInput(BaseReq, kw_only=True):
     session_id: str
 
 
+class SessionHintReqInput(BaseReq, kw_only=True):
+    """Client hint that a session paused on a tool call, or that its tool returned.
+
+    ``event`` is ``"pause"`` (the turn ended with a tool call) or
+    ``"tool_done"``. ``expected_resume_s`` (seconds until the next request) is
+    read only by the oracle warm predictor. Consumed by --cmmh-warm-predictor.
+    """
+
+    session_id: str
+    event: str
+    tool_type: Optional[str] = None
+    expected_resume_s: Optional[float] = None
+
+
 class OpenSessionReqOutput(BaseReq, kw_only=True):
     session_id: Optional[str]
     success: bool

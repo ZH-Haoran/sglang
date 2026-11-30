@@ -2814,6 +2814,45 @@ class ServerArgs:
         "NUMA node the CMM-H write buffer is allocated on (DDR). Unset means unpinned.",
         NS("memory"),
     ] = 0
+    cmmh_warm_predictor: A[
+        Optional[str],
+        Arg(
+            help="Warm paused sessions' KV host pages into the CMM-H device cache "
+            "ahead of their predicted resume, from POST /session_hint. "
+            "oracle: the hint's expected_resume_s; quantile: a per-tool-type "
+            "p50 table (--cmmh-warm-quantile-table); reactive: warm only when "
+            "the tool reports done or the next request arrives. Needs "
+            "--cmmh-touch-threads > 0. Unset disables warming.",
+            choices=["oracle", "quantile", "reactive"],
+        ),
+        NS("memory"),
+    ] = None
+    cmmh_warm_quantile_table: A[
+        Optional[str],
+        "JSON file mapping tool type to predicted seconds until resume "
+        '({"p50_s": {"Bash": 2.1, ..., "_default": 5.0}}) for the quantile predictor.',
+        NS("memory"),
+    ] = None
+    cmmh_warm_budget: A[
+        float,
+        "GiB of warmed-but-not-yet-resumed KV the warm scheduler may hold in the CMM-H device cache.",
+        NS("memory"),
+    ] = 16
+    cmmh_warm_rate: A[
+        float,
+        "Assumed warm rate in GB/s; a session starts warming bytes / rate + --cmmh-warm-lead-extra seconds before its predicted resume.",
+        NS("memory"),
+    ] = 2.0
+    cmmh_warm_lead_extra: A[
+        float,
+        "Seconds added to every warm lead time.",
+        NS("memory"),
+    ] = 2.0
+    cmmh_warm_expire: A[
+        float,
+        "Seconds past its predicted resume after which a warmed session stops counting against the warm budget.",
+        NS("memory"),
+    ] = 30.0
     hicache_write_policy: A[
         str,
         Arg(

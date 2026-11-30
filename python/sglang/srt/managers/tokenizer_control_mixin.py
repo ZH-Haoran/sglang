@@ -21,6 +21,7 @@ from sglang.srt.managers.io_struct import (
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
     CloseSessionReqInput,
+    SessionHintReqInput,
     DestroyWeightsUpdateGroupReqInput,
     DestroyWeightsUpdateGroupReqOutput,
     DetachHiCacheStorageReqInput,
@@ -928,6 +929,13 @@ class TokenizerControlMixin:
     async def close_session(
         self: TokenizerManager,
         obj: CloseSessionReqInput,
+        request: Optional[fastapi.Request] = None,
+    ):
+        await self._async_dispatch_to_scheduler(obj)
+
+    async def session_hint(
+        self: TokenizerManager,
+        obj: SessionHintReqInput,
         request: Optional[fastapi.Request] = None,
     ):
         await self._async_dispatch_to_scheduler(obj)

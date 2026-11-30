@@ -479,6 +479,19 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def release_session(self, session_id: str) -> None:
         pass
 
+    def on_session_hint(
+        self,
+        *,
+        session_id: str,
+        event: str,
+        tool_type: Optional[str],
+        expected_resume_s: Optional[float],
+    ) -> None:
+        """A client tool-call hint; only caches that warm host KV act on it."""
+
+    def on_session_request_arrival(self, session_id: str) -> None:
+        """A request of ``session_id`` arrived at the scheduler."""
+
     def release_radix_session(self, session_id: str) -> None:
         pass
 

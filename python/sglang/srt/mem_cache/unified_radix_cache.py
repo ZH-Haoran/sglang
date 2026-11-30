@@ -493,6 +493,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_pool_group=self.host_pool_group, memory=get_memory()
             )
             self.cache_controller.cmmh_runtime = self.cmmh_runtime
+            if self.cmmh_runtime is not None:
+                self.cmmh_runtime.set_tree_collector(self._cmmh_collect_session_path)
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         self._storage_attachment = StorageAttachment(self)
@@ -922,6 +924,9 @@ class UnifiedRadixCache(BasePrefixCache):
             comp.cleanup_after_caching_req(
                 req, is_finished=True, insert_result=result, insert_params=insert_params
             )
+
+        if self.cmmh_runtime is not None and req.session_id is not None:
+            self.cmmh_runtime.on_request_finished(req.session_id, req.last_node)
 
         if self.enable_session_radix_cache and result is not None:
             from sglang.srt.managers.schedule_batch import FINISH_ABORT
@@ -2979,6 +2984,37 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def open_radix_session(self, session_id: str) -> Optional[int]:
         return self.session_refs.open_radix_session(session_id)
+
+    def on_session_hint(
+        self,
+        *,
+        session_id: str,
+        event: str,
+        tool_type: Optional[str],
+        expected_resume_s: Optional[float],
+    ) -> None:
+        if self.cmmh_runtime is not None:
+            self.cmmh_runtime.on_hint(
+                sid=session_id,
+                event=event,
+                tool_type=tool_type,
+                expected_resume_s=expected_resume_s,
+            )
+
+    def on_session_request_arrival(self, session_id: str) -> None:
+        if self.cmmh_runtime is not None:
+            self.cmmh_runtime.on_request_arrival(session_id)
+
+    def _cmmh_collect_session_path(self, leaf_id: int):
+        from sglang.srt.mem_cache.cmmh.tree_paths import collect_session_path
+
+        kv_pool = self.cmmh_runtime.kv_host_pool
+        return collect_session_path(
+            tree_core=self.tree_core,
+            leaf_id=leaf_id,
+            page_size=kv_pool.page_size,
+            bytes_per_token=kv_pool.size_per_token,
+        )
 
     def ensure_session_generation(self, session_id: str) -> int:
         return self.session_refs.ensure_session_generation(session_id)

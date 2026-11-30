@@ -125,6 +125,7 @@ from sglang.srt.managers.io_struct import (
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
     CloseSessionReqInput,
+    SessionHintReqInput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
@@ -1626,6 +1627,7 @@ class Scheduler(
                 (AbortReq, self.abort_request),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
+                (SessionHintReqInput, self.session_hint),
                 (
                     UpdateWeightFromDiskReqInput,
                     self.weight_updater.update_weights_from_disk,
@@ -2655,6 +2657,8 @@ class Scheduler(
                 multi_item_delimiter_indices=recv_req.multi_item_delimiter_indices,
             )
             req.tokenizer = self.tokenizer
+            if recv_req.session_id is not None:
+                self.tree_cache.on_session_request_arrival(recv_req.session_id)
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -5382,6 +5386,15 @@ class Scheduler(
             or not self.enable_session_radix_cache
         ):
             self.session_controller.close(recv_req)
+
+    def session_hint(self, recv_req: SessionHintReqInput):
+        """Forward a client tool-call hint to the tree cache (KV warm scheduling)."""
+        self.tree_cache.on_session_hint(
+            session_id=recv_req.session_id,
+            event=recv_req.event,
+            tool_type=recv_req.tool_type,
+            expected_resume_s=recv_req.expected_resume_s,
+        )
 
     def maybe_sleep_on_idle(self):
         if self.idle_sleeper is not None:

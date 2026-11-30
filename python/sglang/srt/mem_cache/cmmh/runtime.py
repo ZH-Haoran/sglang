@@ -18,7 +18,18 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.cmmh import touch_ahead
-from sglang.srt.mem_cache.cmmh.kv_ranges import KVRanges, kv_page_ranges, pages_of
+from sglang.srt.mem_cache.cmmh.kv_ranges import (
+    KVRanges,
+    kv_page_ranges,
+    merge_segments,
+    pages_of,
+)
+from sglang.srt.mem_cache.cmmh.session_warm import (
+    Collected,
+    SessionWarmScheduler,
+    WarmHooks,
+    make_predictor,
+)
 from sglang.srt.mem_cache.cmmh.write_buffer import KVWriteBuffer
 
 logger = logging.getLogger(__name__)
@@ -33,6 +44,12 @@ class CmmhConfig(msgspec.Struct, frozen=True, kw_only=True):
     write_buffer_bytes: int = 0
     flush_rate_bytes_per_s: float = 0.25e9
     write_buffer_numa_node: Optional[int] = 0
+    warm_predictor: Optional[str] = None
+    warm_quantile_table: Optional[str] = None
+    warm_budget_bytes: int = 16 << 30
+    warm_rate_bytes_per_s: float = 2e9
+    warm_lead_extra_s: float = 2.0
+    warm_expire_s: float = 30.0
 
     @property
     def touch_enabled(self) -> bool:
@@ -43,8 +60,12 @@ class CmmhConfig(msgspec.Struct, frozen=True, kw_only=True):
         return self.write_buffer_bytes > 0
 
     @property
+    def warm_enabled(self) -> bool:
+        return self.warm_predictor is not None
+
+    @property
     def any_enabled(self) -> bool:
-        return self.touch_enabled or self.write_buffer_enabled
+        return self.touch_enabled or self.write_buffer_enabled or self.warm_enabled
 
 
 class CmmhCounters(msgspec.Struct, kw_only=True):
@@ -148,6 +169,28 @@ class CmmhRuntime:
             )
         if self.write_buffer is not None:
             kv_host_pool.free_listener = self.write_buffer.on_free
+        # Set by the tree cache: session leaf node id -> Collected (whole path).
+        self._tree_collect: Optional[Callable[[int], Collected]] = None
+        self.warm: Optional[SessionWarmScheduler] = None
+        if config.warm_enabled:
+            if not config.touch_enabled:
+                raise ValueError("--cmmh-warm-predictor needs --cmmh-touch-threads > 0.")
+            self.warm = SessionWarmScheduler(
+                predictor=make_predictor(config.warm_predictor, config.warm_quantile_table),
+                budget_bytes=config.warm_budget_bytes,
+                page_bytes=kv_host_pool.page_size * kv_host_pool.size_per_token,
+                warm_rate_bytes_per_s=config.warm_rate_bytes_per_s,
+                lead_extra_s=config.warm_lead_extra_s,
+                expire_s=config.warm_expire_s,
+                hooks=WarmHooks(
+                    collect=self._collect,
+                    start=self._start_warm,
+                    is_done=touch_ahead.is_done,
+                    release=touch_ahead.release,
+                ),
+            )
+            if self.write_buffer is not None:
+                self.write_buffer.flush_priority = self.warm.flush_priority
         # Handed from prepare_* to the matching note_*_submitted call.
         self._pending_load_seq: Optional[int] = None
         self._pending_batch: Optional[int] = None
@@ -240,11 +283,59 @@ class CmmhRuntime:
             self.write_buffer.note_backup_submitted(self._pending_batch, finish_event)
             self._pending_batch = None
 
+    # ---- session warming ----
+
+    def set_tree_collector(self, collect: Callable[[int], Collected]) -> None:
+        self._tree_collect = collect
+
+    def _collect(self, leaf: int) -> Collected:
+        c = self._tree_collect(leaf)
+        if self.write_buffer is not None and c.pages.numel() > 0:
+            # Pages still in the DDR buffer are read from DDR; nothing to warm.
+            c = c._replace(pages=c.pages[~self.write_buffer.staged_mask(c.pages)])
+        return c
+
+    def _start_warm(self, pages: torch.Tensor) -> int:
+        pool = self.kv_host_pool
+        r = merge_segments(
+            kv_page_ranges(
+                k_buffer=pool.k_buffer,
+                v_buffer=pool.v_buffer,
+                layout=pool.layout,
+                page_size=pool.page_size,
+                pages=pages,
+            )
+        )
+        return touch_ahead.warm_ranges(
+            r.ptrs,
+            r.lens,
+            r.seg_ends,
+            self.config.touch_threads,
+            cpu_node=self.config.touch_cpu_node,
+            priority=touch_ahead.PRIORITY_WARM,
+        )
+
+    def on_request_finished(self, session_id: str, leaf: Optional[int]) -> None:
+        if self.warm is not None:
+            self.warm.on_request_finished(session_id, leaf)
+
+    def on_request_arrival(self, session_id: str) -> None:
+        if self.warm is not None:
+            self.warm.on_request_arrival(session_id)
+
+    def on_hint(self, **kwargs) -> None:
+        if self.warm is None:
+            logger.warning("session hint ignored: --cmmh-warm-predictor is not set")
+            return
+        self.warm.on_hint(**kwargs)
+
     # ---- periodic ----
 
     def tick(self) -> None:
         if self._toucher is not None:
             self._toucher.reap(self.counters)
+        if self.warm is not None:
+            self.warm.tick()
         now = time.monotonic()
         if now - self._last_stats_log >= _STATS_LOG_INTERVAL_S:
             self._last_stats_log = now
@@ -258,6 +349,10 @@ class CmmhRuntime:
         if self.write_buffer is not None:
             out["write_buffer"] = msgspec.to_builtins(self.write_buffer.counters)
             out["write_buffer"]["occupancy"] = round(self.write_buffer.occupancy(), 4)
+        if self.warm is not None:
+            out["warm"] = msgspec.to_builtins(self.warm.counters)
+            out["warm"]["outstanding_bytes"] = self.warm.outstanding_bytes
+            out["warm"]["states"] = self.warm.session_states()
         return out
 
 
@@ -271,6 +366,12 @@ def build_cmmh_runtime(*, host_pool_group, memory) -> Optional[CmmhRuntime]:
         write_buffer_bytes=int(memory.cmmh_write_buffer_size * 2**30),
         flush_rate_bytes_per_s=memory.cmmh_flush_rate * 1e9,
         write_buffer_numa_node=memory.cmmh_write_buffer_numa_node,
+        warm_predictor=memory.cmmh_warm_predictor,
+        warm_quantile_table=memory.cmmh_warm_quantile_table,
+        warm_budget_bytes=int(memory.cmmh_warm_budget * 2**30),
+        warm_rate_bytes_per_s=memory.cmmh_warm_rate * 1e9,
+        warm_lead_extra_s=memory.cmmh_warm_lead_extra,
+        warm_expire_s=memory.cmmh_warm_expire,
     )
     if not config.any_enabled:
         return None
