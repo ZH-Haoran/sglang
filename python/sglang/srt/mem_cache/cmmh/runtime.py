@@ -2,8 +2,8 @@
 
 Owns everything that treats the KV host pool as CXL-SSD-backed memory rather
 than plain DRAM: CPU touch-ahead in front of layer-wise loads, the DDR write
-buffer in front of backups, and the bookkeeping of loads in flight that the
-flusher gates on.
+buffer in front of backups, the bookkeeping of loads in flight that the
+flusher gates on, session warming and stage before admit.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import json
 import logging
 import threading
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import msgspec
 import torch
@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.cmmh.session_warm import (
     WarmHooks,
     make_predictor,
 )
+from sglang.srt.mem_cache.cmmh.stage_admit import AdmissionStager, StageConfig, StageHooks
 from sglang.srt.mem_cache.cmmh.write_buffer import KVWriteBuffer
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,12 @@ class CmmhConfig(msgspec.Struct, frozen=True, kw_only=True):
     warm_rate_bytes_per_s: float = 2e9
     warm_lead_extra_s: float = 2.0
     warm_expire_s: float = 30.0
+    stage_before_admit: bool = False
+    stage_min_bytes: int = 128 << 20
+    stage_max_inflight: int = 2
+    stage_budget_bytes: int = 24 << 30
+    stage_max_hold_s: float = 3.0
+    stage_lookahead: int = 8
 
     @property
     def touch_enabled(self) -> bool:
@@ -64,8 +71,12 @@ class CmmhConfig(msgspec.Struct, frozen=True, kw_only=True):
         return self.warm_predictor is not None
 
     @property
+    def stage_enabled(self) -> bool:
+        return self.stage_before_admit
+
+    @property
     def any_enabled(self) -> bool:
-        return self.touch_enabled or self.write_buffer_enabled or self.warm_enabled
+        return self.touch_enabled or self.write_buffer_enabled or self.warm_enabled or self.stage_enabled
 
 
 class CmmhCounters(msgspec.Struct, kw_only=True):
@@ -191,6 +202,37 @@ class CmmhRuntime:
             )
             if self.write_buffer is not None:
                 self.write_buffer.flush_priority = self.warm.flush_priority
+        # Set by the tree cache: look-ahead match of a queued request, host pin / unpin of a node.
+        self._tree_stage_match: Optional[Callable[[Any], Optional[int]]] = None
+        self._tree_pin: Optional[Callable[[int], Any]] = None
+        self._tree_unpin: Optional[Callable[[int, Any], None]] = None
+        self.stager: Optional[AdmissionStager] = None
+        if config.stage_enabled:
+            if not config.touch_enabled:
+                raise ValueError("--cmmh-stage-before-admit needs --cmmh-touch-threads > 0.")
+            self.stager = AdmissionStager(
+                config=StageConfig(
+                    min_bytes=config.stage_min_bytes,
+                    max_inflight=config.stage_max_inflight,
+                    budget_bytes=config.stage_budget_bytes,
+                    max_hold_s=config.stage_max_hold_s,
+                    lookahead=config.stage_lookahead,
+                ),
+                page_bytes=kv_host_pool.page_size * kv_host_pool.size_per_token,
+                hooks=StageHooks(
+                    match=lambda req: self._tree_stage_match(req),
+                    collect=self._stage_collect,
+                    pin=lambda node: self._tree_pin(node),
+                    unpin=lambda node, tok: self._tree_unpin(node, tok),
+                    start=self._start_stage,
+                    is_done=touch_ahead.is_done,
+                    cancel=touch_ahead.cancel,
+                    release=touch_ahead.release,
+                    busy_s=_job_busy_s,
+                ),
+            )
+        # Extra sections of the CMMH_STATS line (e.g. the tree's host evictions).
+        self._stats_sources: Dict[str, Callable[[], dict]] = {}
         # Handed from prepare_* to the matching note_*_submitted call.
         self._pending_load_seq: Optional[int] = None
         self._pending_batch: Optional[int] = None
@@ -295,7 +337,7 @@ class CmmhRuntime:
             c = c._replace(pages=c.pages[~self.write_buffer.staged_mask(c.pages)])
         return c
 
-    def _start_warm(self, pages: torch.Tensor) -> int:
+    def _start_warm(self, pages: torch.Tensor, priority: int = touch_ahead.PRIORITY_WARM) -> int:
         pool = self.kv_host_pool
         r = merge_segments(
             kv_page_ranges(
@@ -312,8 +354,27 @@ class CmmhRuntime:
             r.seg_ends,
             self.config.touch_threads,
             cpu_node=self.config.touch_cpu_node,
-            priority=touch_ahead.PRIORITY_WARM,
+            priority=priority,
         )
+
+    # ---- stage before admit ----
+
+    def set_stage_tree_hooks(
+        self,
+        *,
+        match: Callable[[Any], Optional[int]],
+        pin: Callable[[int], Any],
+        unpin: Callable[[int, Any], None],
+    ) -> None:
+        self._tree_stage_match = match
+        self._tree_pin = pin
+        self._tree_unpin = unpin
+
+    def _stage_collect(self, node: int) -> List[int]:
+        return self._collect(node).pages.tolist()
+
+    def _start_stage(self, pages: List[int]) -> int:
+        return self._start_warm(torch.tensor(pages, dtype=torch.int64), priority=touch_ahead.PRIORITY_STAGE)
 
     def on_request_finished(self, session_id: str, leaf: Optional[int]) -> None:
         if self.warm is not None:
@@ -334,6 +395,9 @@ class CmmhRuntime:
         self.warm.on_hint(**kwargs)
 
     # ---- periodic ----
+
+    def add_stats_source(self, name: str, fn: Callable[[], dict]) -> None:
+        self._stats_sources[name] = fn
 
     def tick(self) -> None:
         if self._toucher is not None:
@@ -357,7 +421,20 @@ class CmmhRuntime:
             out["warm"] = msgspec.to_builtins(self.warm.counters)
             out["warm"]["outstanding_bytes"] = self.warm.outstanding_bytes
             out["warm"]["states"] = self.warm.session_states()
+        if self.stager is not None:
+            out["stage"] = self.stager.stats()
+        for name, fn in self._stats_sources.items():
+            out[name] = fn()
         return out
+
+
+def _job_busy_s(handle: int) -> float:
+    """First touch to last touch of a touch job (to now if it was cancelled mid-way)."""
+    s = touch_ahead.job_stats(handle)
+    if s.first_ns == 0:
+        return 0.0
+    end = s.done_ns if s.done_ns else time.monotonic_ns()
+    return max(0, end - s.first_ns) / 1e9
 
 
 def build_cmmh_runtime(*, host_pool_group, memory) -> Optional[CmmhRuntime]:
@@ -376,6 +453,12 @@ def build_cmmh_runtime(*, host_pool_group, memory) -> Optional[CmmhRuntime]:
         warm_rate_bytes_per_s=memory.cmmh_warm_rate * 1e9,
         warm_lead_extra_s=memory.cmmh_warm_lead_extra,
         warm_expire_s=memory.cmmh_warm_expire,
+        stage_before_admit=memory.cmmh_stage_before_admit,
+        stage_min_bytes=int(memory.cmmh_stage_min_size * 2**30),
+        stage_max_inflight=memory.cmmh_stage_max_inflight,
+        stage_budget_bytes=int(memory.cmmh_stage_budget * 2**30),
+        stage_max_hold_s=memory.cmmh_stage_max_hold,
+        stage_lookahead=memory.cmmh_stage_lookahead,
     )
     if not config.any_enabled:
         return None

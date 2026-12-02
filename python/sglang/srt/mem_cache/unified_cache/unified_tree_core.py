@@ -480,6 +480,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.full_host_duplicates: dict[NodeId, UnifiedTreeNode] = {}
         # Rolling digest of reclaim victim ids, cross-checked across TP ranks.
         self.write_back_duplicate_reclaim_digest: int = 0
+        # Host-tier evictions per component, split by whether a session still
+        # referenced the entry (--enable-session-radix-cache): [unreferenced, referenced],
+        # in the component's host units (tokens for KV, states for Mamba). Cumulative.
+        self.host_evictions: dict[ComponentType, list[int]] = {
+            ct: [0, 0] for ct in self.component_types
+        }
 
         self._empty_match_result = MatchResult(
             device_indices=torch.empty(
@@ -1443,6 +1449,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node, tracker, device_frees=device_frees, host_frees=host_frees
         )
 
+    def host_eviction_stats(self) -> dict:
+        """{"full": {"unref": n, "ref": n}, "mamba": {...}}: cumulative host evictions."""
+        return {
+            str(ct): {"unref": v[0], "ref": v[1]}
+            for ct, v in self.host_evictions.items()
+        }
+
     def drive_host_eviction(
         self, component_type: ComponentType, num_tokens: int
     ) -> DriveHostEvictionResult:
@@ -1716,9 +1729,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         target: EvictLayer = EvictLayer.DEVICE,
         tracker: Optional[dict[ComponentType, int]] = None,
     ) -> tuple[int, int]:
+        referenced = getattr(node.component_data[comp.component_type], "session_ref", 0) > 0
         device_freed, host_freed = comp.evict_component(
             node, target=target, device_frees=device_frees, host_frees=host_frees
         )
+        if EvictLayer.HOST in target and host_freed > 0:
+            self.host_evictions[comp.component_type][int(referenced)] += host_freed
         if tracker is not None:
             if EvictLayer.DEVICE in target:
                 tracker[comp.component_type] += device_freed

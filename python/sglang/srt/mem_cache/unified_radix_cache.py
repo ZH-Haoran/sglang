@@ -360,6 +360,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
+        stager = self.cmmh_stager
+        if stager is not None:
+            stager.reset(unpin=False)  # its pinned nodes go with the tree
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -495,6 +498,15 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.cmmh_runtime = self.cmmh_runtime
             if self.cmmh_runtime is not None:
                 self.cmmh_runtime.set_tree_collector(self._cmmh_collect_session_path)
+                self.cmmh_runtime.set_stage_tree_hooks(
+                    match=self._cmmh_stage_match,
+                    pin=self._cmmh_pin_host,
+                    unpin=self._cmmh_unpin_host,
+                )
+                if hasattr(self.tree_core, "host_eviction_stats"):
+                    self.cmmh_runtime.add_stats_source(
+                        "host_evictions", self.tree_core.host_eviction_stats
+                    )
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         self._storage_attachment = StorageAttachment(self)
@@ -3017,6 +3029,57 @@ class UnifiedRadixCache(BasePrefixCache):
             page_size=kv_pool.page_size,
             bytes_per_token=kv_pool.size_per_token,
         )
+
+    # ---- CMM-H stage before admit (mem_cache/cmmh/stage_admit.py) ----
+
+    @property
+    def cmmh_stager(self):
+        """The scheduler's stage-before-admit hook, or None when --cmmh-stage-before-admit is off."""
+        runtime = getattr(self, "cmmh_runtime", None)
+        return runtime.stager if runtime is not None else None
+
+    def _cmmh_stage_match(self, req) -> Optional[NodeId]:
+        """Look-ahead match of a queued request: its deepest matched node if part of
+        its prefix is on host only, else None. Unlike the admission match, no Mamba
+        copy-on-write slot is taken."""
+        if (
+            self.disable
+            or self.linker is not None
+            or self.buffer_pipeline is not None
+            or getattr(req, "session", None) is not None  # streaming session slot
+            or req.is_dllm()
+            or req.positional_embed_overrides is not None
+        ):
+            return None
+        req._refresh_fill_ids()
+        ids = req.full_untruncated_fill_ids
+        limit = req._compute_max_prefix_len(len(ids))
+        tail = self.swa_reprefill_tail_tokens()
+        if tail:
+            limit = min(limit, max(0, len(ids) - tail))
+        result = self.match_prefix(
+            MatchPrefixParams(
+                key=RadixKey(
+                    token_ids=ids,
+                    extra_key=req.extra_key,
+                    limit=limit,
+                    cache_salt=req.cache_salt,
+                ),
+                req=req,
+                cow_mamba=False,
+            )
+        )
+        return result.best_match_node if result.host_hit_length > 0 else None
+
+    def _cmmh_pin_host(self, node_id: NodeId) -> DecLockRefParams:
+        # The same host lock load_back takes: the node's host copy cannot be evicted.
+        return self.inc_host_lock_ref(node_id).to_dec_params()
+
+    def _cmmh_unpin_host(self, node_id: NodeId, params: DecLockRefParams) -> None:
+        try:
+            self.dec_host_lock_ref(node_id, params)
+        except KeyError:
+            logger.warning("CMM-H stage: pinned node %s is gone from the tree", node_id)
 
     def ensure_session_generation(self, session_id: str) -> int:
         return self.session_refs.ensure_session_generation(session_id)

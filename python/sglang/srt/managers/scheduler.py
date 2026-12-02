@@ -3548,6 +3548,14 @@ class Scheduler(
             if self.enable_hicache_storage:
                 self._retry_missed_storage_prefetches()
 
+        # CMM-H stage before admit: release requests that left the queue, reap
+        # staging jobs, match the look-ahead window and start staging. Runs
+        # even when no request can be admitted this round (the backlog is when
+        # staging has the most time to work).
+        stager = getattr(self.tree_cache, "cmmh_stager", None)
+        if stager is not None:
+            stager.begin_round(self.waiting_queue)
+
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
             running_batch.batch_is_full = False
@@ -3686,7 +3694,17 @@ class Scheduler(
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
 
+            if stager is not None and stager.hold_before_match(req):
+                # Its CMM-H pages are still being staged: skip it, admit the ones behind it.
+                continue
+            held_mamba = req.kv.holds_mamba
             req.init_next_round_input(self.tree_cache)
+            if stager is not None and stager.hold_after_match(
+                req, req.best_match_node if req.host_hit_length > 0 else None
+            ):
+                # Enough of its prefix is cold on CMM-H: staging started; undo the match's Mamba slot.
+                self._undo_unadmitted_mamba(req, held_before=held_mamba)
+                continue
             if (
                 self.enable_hicache_storage
                 and get_memory().hicache_host_memory_mode == "buffer_only"
@@ -3746,6 +3764,9 @@ class Scheduler(
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
+        if stager is not None and can_run_list:
+            # Their loads hold their own host locks now; drop the staging pins.
+            stager.on_admitted(can_run_list)
         if len(can_run_list) == 0:
             return None, running_batch
 
@@ -3841,6 +3862,22 @@ class Scheduler(
             new_batch.decoding_reqs = None
 
         return new_batch, running_batch
+
+    def _undo_unadmitted_mamba(self, req: Req, *, held_before: bool) -> None:
+        """Undo the Mamba copy-on-write that init_next_round_input staged for a
+        request that is not admitted this round (as for a rejected request);
+        a slot the request already held before the match is kept."""
+        req.kv.mamba_cow_src_index = None
+        req.kv.mamba_needs_clear = False
+        if (
+            req.kv.holds_mamba
+            and not held_before
+            and not getattr(req, "session", None)
+        ):
+            self.tree_cache.req_to_token_pool.mamba_allocator.free(
+                req.kv.mamba_pool_idx.unsqueeze(-1)
+            )
+            req.kv.mamba_pool_idx = None
 
     def _can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]

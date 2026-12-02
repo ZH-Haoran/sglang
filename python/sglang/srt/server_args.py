@@ -2859,6 +2859,41 @@ class ServerArgs:
         "session is given up: it stops counting against the warm budget and is not warmed again until it resumes.",
         NS("memory"),
     ] = 30.0
+    cmmh_stage_before_admit: A[
+        bool,
+        "Stage before admit: while a request waits in the queue, touch its KV host pages that are evicted from "
+        "the GPU (and not in the CMM-H write buffer) so the CMM-H pulls them into its device DRAM cache, and hold "
+        "the request at admission until they are staged (other requests are admitted meanwhile; at most "
+        "--cmmh-stage-max-hold seconds). Needs --cmmh-touch-threads > 0.",
+        NS("memory"),
+    ] = False
+    cmmh_stage_min_size: A[
+        float,
+        "GiB of KV a request must have to stage for stage before admit to stage and hold it.",
+        NS("memory"),
+    ] = 0.125
+    cmmh_stage_max_inflight: A[
+        int,
+        "Requests staged at once, in admission order.",
+        NS("memory"),
+    ] = 2
+    cmmh_stage_budget: A[
+        float,
+        "GiB of staged-but-not-yet-admitted KV (kept well under the ~64 GiB CMM-H device cache); one request "
+        "larger than it may still stage alone.",
+        NS("memory"),
+    ] = 24
+    cmmh_stage_max_hold: A[
+        float,
+        "Seconds a request may be held at admission for staging in total; then it is admitted on the existing load path.",
+        NS("memory"),
+    ] = 3.0
+    cmmh_stage_lookahead: A[
+        int,
+        "Queued requests at the head of the waiting queue that stage before admit matches (once each) and "
+        "starts staging for ahead of admission.",
+        NS("memory"),
+    ] = 8
     hicache_write_policy: A[
         str,
         Arg(

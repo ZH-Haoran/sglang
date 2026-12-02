@@ -18,9 +18,11 @@ import torch
 DEFAULT_UNIT_BYTES = 1 << 20
 DEFAULT_CHUNK_BYTES = 16 << 20
 
-# Job priorities: workers always serve the highest-priority job with work left.
+# Job priorities: workers always serve the highest-priority job with work left. Resume loads are on the GPU's
+# critical path; staging (stage_admit) is tied to admission; predictive warming is furthest ahead.
 PRIORITY_WARM = 1
-PRIORITY_RESUME = 2
+PRIORITY_STAGE = 2
+PRIORITY_RESUME = 3
 
 _ext = None
 _ext_lock = threading.Lock()
